@@ -267,7 +267,7 @@ test.describe('P2 — Edge Cases', () => {
     // Create an event
     await createEvent(page, { title: 'Resizable Event' });
 
-    const eventPill = page.getByText('Resizable Event').first();
+    const eventPill = page.getByRole('button', { name: /^Resizable Event,/ });
     await expect(eventPill).toBeVisible({ timeout: 10_000 });
 
     // Find the event block container (which has the resize handle)
@@ -287,7 +287,7 @@ test.describe('P2 — Edge Cases', () => {
       await page.mouse.up();
 
       // Verify event still exists after resize attempt
-      await expect(page.getByText('Resizable Event')).toBeVisible({ timeout: 5_000 });
+      await expect(eventPill).toBeVisible({ timeout: 5_000 });
 
       // Soft check: verify the height changed (drag may not work reliably in headless)
       const boxAfter = (await eventBlock.boundingBox()) ?? (await eventPill.boundingBox());
@@ -297,7 +297,7 @@ test.describe('P2 — Edge Cases', () => {
       }
     } else {
       // Event block is too small or not found — just verify the event exists
-      await expect(page.getByText('Resizable Event')).toBeVisible();
+      await expect(eventPill).toBeVisible();
     }
   });
 });

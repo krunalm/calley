@@ -38,7 +38,7 @@ test.describe('P1 — Core Features', () => {
     await drawer.waitFor({ state: 'hidden', timeout: 5_000 }).catch(() => {});
 
     // Find the event pill
-    const eventPill = page.getByText('Draggable Event').first();
+    const eventPill = page.getByRole('button', { name: /^Draggable Event,/ });
     await expect(eventPill).toBeVisible({ timeout: 10_000 });
 
     // Capture position before drag
@@ -57,11 +57,11 @@ test.describe('P1 — Core Features', () => {
     }
 
     // Verify event still exists after drag
-    await expect(page.getByText('Draggable Event')).toBeVisible({ timeout: 5_000 });
+    await expect(eventPill).toBeVisible({ timeout: 5_000 });
 
     // Verify the pill actually moved
     if (boxBefore) {
-      const boxAfter = await page.getByText('Draggable Event').first().boundingBox();
+      const boxAfter = await eventPill.boundingBox();
       if (boxAfter) {
         expect(boxAfter.y).not.toBe(boxBefore.y);
       }
@@ -87,7 +87,8 @@ test.describe('P1 — Core Features', () => {
     await page.getByRole('button', { name: /^create$/i }).click();
     await drawer.waitFor({ state: 'hidden', timeout: 5_000 }).catch(() => {});
 
-    await expect(page.getByText('Searchable Meeting').first()).toBeVisible({ timeout: 10_000 });
+    const eventPill = page.getByRole('button', { name: /^Searchable Meeting,/ });
+    await expect(eventPill).toBeVisible({ timeout: 10_000 });
 
     // Open search dialog — CI runs on Linux so use Control+k
     await page.keyboard.press('Control+k');
@@ -107,7 +108,7 @@ test.describe('P1 — Core Features', () => {
     await page.keyboard.press('Enter');
 
     // Verify the event is shown after selecting the search result
-    await expect(page.getByText('Searchable Meeting')).toBeVisible({ timeout: 5_000 });
+    await expect(eventPill).toBeVisible({ timeout: 5_000 });
   });
 
   test('Mobile viewport: agenda view navigation + task panel toggle', async ({ page }) => {

@@ -8,7 +8,7 @@ export type {
   EditScope,
   PaginationInput,
   Visibility,
-} from '../schemas/common.schema';
+} from '../schemas/common.schema.js';
 
 // ─── Auth ───────────────────────────────────────────────────────────
 
@@ -20,7 +20,7 @@ export type {
   ResetPasswordInput,
   SignupInput,
   UpdateProfileInput,
-} from '../schemas/auth.schema';
+} from '../schemas/auth.schema.js';
 
 // ─── Events ─────────────────────────────────────────────────────────
 
@@ -29,7 +29,7 @@ export type {
   EventScopeQuery,
   ListEventsQuery,
   UpdateEventInput,
-} from '../schemas/event.schema';
+} from '../schemas/event.schema.js';
 
 // ─── Tasks ──────────────────────────────────────────────────────────
 
@@ -41,23 +41,23 @@ export type {
   ReorderTasksInput,
   TaskScopeQuery,
   UpdateTaskInput,
-} from '../schemas/task.schema';
+} from '../schemas/task.schema.js';
 
 // ─── Categories ─────────────────────────────────────────────────────
 
-export type { CreateCategoryInput, UpdateCategoryInput } from '../schemas/category.schema';
+export type { CreateCategoryInput, UpdateCategoryInput } from '../schemas/category.schema.js';
 
 // ─── Reminders ──────────────────────────────────────────────────────
 
-export type { CreateReminderInput, ListRemindersQuery } from '../schemas/reminder.schema';
+export type { CreateReminderInput, ListRemindersQuery } from '../schemas/reminder.schema.js';
 
 // ─── Push Subscriptions ─────────────────────────────────────────────
 
-export type { CreatePushSubscriptionInput } from '../schemas/push-subscription.schema';
+export type { CreatePushSubscriptionInput } from '../schemas/push-subscription.schema.js';
 
 // ─── Search ─────────────────────────────────────────────────────────
 
-export type { SearchQuery } from '../schemas/search.schema';
+export type { SearchQuery } from '../schemas/search.schema.js';
 
 // ─── Domain Entity Types (API response shapes) ──────────────────────
 // These represent the full entity shapes returned from the API.

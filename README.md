@@ -491,7 +491,7 @@ lsof -i :4000
 
 ### Redis connection warnings
 
-The API will start without Redis but with limited functionality (no rate limiting, no reminders). Ensure Redis is running:
+Redis supplies the rate-limit counters and reminder queues. When counters are unavailable, password login, signup and recovery return HTTP 503 and a retry interval. Ordinary reads continue. To start Redis locally:
 
 ```bash
 docker compose -f docker/docker-compose.dev.yml up -d redis

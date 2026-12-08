@@ -18,7 +18,7 @@ export {
   paginationSchema,
   timezoneSchema,
   visibilitySchema,
-} from './schemas/common.schema';
+} from './schemas/common.schema.js';
 
 // Auth
 export {
@@ -29,7 +29,7 @@ export {
   resetPasswordSchema,
   signupSchema,
   updateProfileSchema,
-} from './schemas/auth.schema';
+} from './schemas/auth.schema.js';
 
 // Events
 export {
@@ -38,7 +38,7 @@ export {
   eventScopeQuerySchema,
   listEventsQuerySchema,
   updateEventSchema,
-} from './schemas/event.schema';
+} from './schemas/event.schema.js';
 
 // Tasks
 export {
@@ -53,14 +53,14 @@ export {
   taskScopeQuerySchema,
   taskStatusSchema,
   updateTaskSchema,
-} from './schemas/task.schema';
+} from './schemas/task.schema.js';
 
 // Categories
 export {
   categoryIdParamSchema,
   createCategorySchema,
   updateCategorySchema,
-} from './schemas/category.schema';
+} from './schemas/category.schema.js';
 
 // Reminders
 export {
@@ -69,16 +69,16 @@ export {
   reminderIdParamSchema,
   reminderItemTypeSchema,
   reminderMethodSchema,
-} from './schemas/reminder.schema';
+} from './schemas/reminder.schema.js';
 
 // Push Subscriptions
 export {
   createPushSubscriptionSchema,
   pushSubscriptionIdParamSchema,
-} from './schemas/push-subscription.schema';
+} from './schemas/push-subscription.schema.js';
 
 // Search
-export { searchQuerySchema } from './schemas/search.schema';
+export { searchQuerySchema } from './schemas/search.schema.js';
 
 // ─── Types ──────────────────────────────────────────────────────────
 
@@ -122,7 +122,7 @@ export type {
   UpdateTaskInput,
   User,
   Visibility,
-} from './types/index';
+} from './types/index.js';
 
 // ─── Constants ──────────────────────────────────────────────────────
 
@@ -133,13 +133,13 @@ export {
   MAX_RECURRENCE_INSTANCES,
   RECURRENCE_PRESETS,
   REMINDER_PRESETS,
-} from './constants/colors';
-export type { TaskPriority } from './constants/priorities';
-export { PRIORITY_LABELS, PRIORITY_ORDER, TASK_PRIORITIES } from './constants/priorities';
-export type { TaskStatus, VisibilityOption } from './constants/statuses';
+} from './constants/colors.js';
+export type { TaskPriority } from './constants/priorities.js';
+export { PRIORITY_LABELS, PRIORITY_ORDER, TASK_PRIORITIES } from './constants/priorities.js';
+export type { TaskStatus, VisibilityOption } from './constants/statuses.js';
 export {
   STATUS_LABELS,
   TASK_STATUSES,
   VISIBILITY_LABELS,
   VISIBILITY_OPTIONS,
-} from './constants/statuses';
+} from './constants/statuses.js';

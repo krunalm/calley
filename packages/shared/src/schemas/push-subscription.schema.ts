@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { cuid2Schema } from './common.schema';
+import { cuid2Schema } from './common.schema.js';
 
 // ─── Create Push Subscription ──────────────────────────────────────
 

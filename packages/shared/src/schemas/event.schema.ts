@@ -8,7 +8,7 @@ import {
   isSupportedRange,
   MAX_QUERY_RANGE_DAYS,
   visibilitySchema,
-} from './common.schema';
+} from './common.schema.js';
 
 // ─── Create Event ───────────────────────────────────────────────────
 

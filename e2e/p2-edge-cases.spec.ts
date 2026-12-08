@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 
 import {
+  calendarEvent,
   createEvent,
   createTestUser,
   ensureTaskPanelOpen,
@@ -267,15 +268,10 @@ test.describe('P2 — Edge Cases', () => {
     // Create an event
     await createEvent(page, { title: 'Resizable Event' });
 
-    const eventPill = page.getByText('Resizable Event').first();
+    const eventPill = calendarEvent(page, 'Resizable Event');
     await expect(eventPill).toBeVisible({ timeout: 10_000 });
 
-    // Find the event block container (which has the resize handle)
-    const eventBlock = page
-      .locator('[data-event-id]')
-      .filter({ hasText: 'Resizable Event' })
-      .first();
-    const box = (await eventBlock.boundingBox()) ?? (await eventPill.boundingBox());
+    const box = await eventPill.boundingBox();
     if (box && box.height > 10) {
       const originalHeight = box.height;
 
@@ -287,17 +283,17 @@ test.describe('P2 — Edge Cases', () => {
       await page.mouse.up();
 
       // Verify event still exists after resize attempt
-      await expect(page.getByText('Resizable Event')).toBeVisible({ timeout: 5_000 });
+      await expect(eventPill).toBeVisible({ timeout: 5_000 });
 
       // Soft check: verify the height changed (drag may not work reliably in headless)
-      const boxAfter = (await eventBlock.boundingBox()) ?? (await eventPill.boundingBox());
+      const boxAfter = await eventPill.boundingBox();
       if (boxAfter) {
         // Use expect.soft so this doesn't fail the entire test
         expect.soft(boxAfter.height).not.toBe(originalHeight);
       }
     } else {
       // Event block is too small or not found — just verify the event exists
-      await expect(page.getByText('Resizable Event')).toBeVisible();
+      await expect(eventPill).toBeVisible();
     }
   });
 });

@@ -10,11 +10,11 @@ ARG VITE_API_URL=/api/v1
 ENV VITE_API_URL=${VITE_API_URL}
 ARG VITE_VAPID_PUBLIC_KEY=""
 ENV VITE_VAPID_PUBLIC_KEY=${VITE_VAPID_PUBLIC_KEY}
-COPY pnpm-lock.yaml pnpm-workspace.yaml turbo.json package.json ./
+COPY pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json turbo.json package.json ./
 COPY apps/web/ ./apps/web/
 COPY packages/shared/ ./packages/shared/
 RUN pnpm install --frozen-lockfile
-RUN pnpm turbo build --filter=web
+RUN pnpm turbo build --filter=@calley/web
 
 FROM nginx:alpine AS runtime
 COPY --from=build /app/apps/web/dist /usr/share/nginx/html

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { cuid2Schema, hexColorSchema } from './common.schema';
+import { cuid2Schema, hexColorSchema } from './common.schema.js';
 
 // ─── Param Schemas ──────────────────────────────────────────────────
 

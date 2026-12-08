@@ -65,7 +65,7 @@ function getIpAddress(c: Context): string | null {
 
 auth.post(
   '/auth/signup',
-  rateLimit({ limit: 3, windowSeconds: 3600, keyPrefix: 'auth:signup' }),
+  rateLimit({ limit: 3, windowSeconds: 3600, keyPrefix: 'auth:signup', failClosed: true }),
   doubleSubmitCsrf,
   validate('json', signupSchema),
   async (c) => {
@@ -88,7 +88,7 @@ auth.post(
 
 auth.post(
   '/auth/login',
-  rateLimit({ limit: 5, windowSeconds: 900, keyPrefix: 'auth:login' }),
+  rateLimit({ limit: 5, windowSeconds: 900, keyPrefix: 'auth:login', failClosed: true }),
   doubleSubmitCsrf,
   validate('json', loginSchema),
   async (c) => {
@@ -111,7 +111,7 @@ auth.post(
 
 auth.post(
   '/auth/forgot-password',
-  rateLimit({ limit: 3, windowSeconds: 3600, keyPrefix: 'auth:forgot-password' }),
+  rateLimit({ limit: 3, windowSeconds: 3600, keyPrefix: 'auth:forgot-password', failClosed: true }),
   doubleSubmitCsrf,
   validate('json', forgotPasswordSchema),
   async (c) => {
@@ -125,7 +125,7 @@ auth.post(
 
 auth.post(
   '/auth/reset-password',
-  rateLimit({ limit: 5, windowSeconds: 3600, keyPrefix: 'auth:reset-password' }),
+  rateLimit({ limit: 5, windowSeconds: 3600, keyPrefix: 'auth:reset-password', failClosed: true }),
   doubleSubmitCsrf,
   validate('json', resetPasswordSchema),
   async (c) => {

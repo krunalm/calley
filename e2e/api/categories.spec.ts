@@ -105,22 +105,13 @@ test.describe('API — create category', () => {
     expect(res.status()).toBe(400);
   });
 
-  test('enforces the 20-category cap', async ({ api }) => {
-    // One default category already exists, so 19 more reach the cap.
-    for (let i = 0; i < 19; i += 1) {
-      const res = await api.post('/categories', {
-        name: `Cat ${i} ${Date.now()}`,
-        color: '#3B82F6',
-      });
-      expect(res.status()).toBe(201);
-    }
-
-    const overflow = await api.post('/categories', {
-      name: `Overflow ${Date.now()}`,
-      color: '#3B82F6',
-    });
-    expect(overflow.status()).toBe(422);
-    expect((await errorBody(overflow)).message).toMatch(/maximum of 20/i);
+  test('enforces the 20-category cap for concurrent creates', async ({ api }) => {
+    for (let i = 0; i < 18; i++) await api.createCategory(`Cat ${i}`, '#3B82F6');
+    const responses = await Promise.all(
+      ['A', 'B'].map((name) => api.post('/categories', { name, color: '#3B82F6' })),
+    );
+    expect(responses.map((response) => response.status()).sort()).toEqual([201, 422]);
+    expect(await api.categories()).toHaveLength(20);
   });
 
   test('creating requires authentication', async ({ anonApi }) => {

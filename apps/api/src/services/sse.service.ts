@@ -51,7 +51,8 @@ export const MAX_QUEUE_BACKLOG_BYTES = 1024 * 1024;
 
 // ─── Service ────────────────────────────────────────────────────────
 
-class SSEService {
+export class SSEService {
+  private shuttingDown = false;
   /** Map of userId → Set of SSE connections */
   private connections = new Map<string, Set<SSEConnection>>();
 
@@ -67,6 +68,7 @@ class SSEService {
    * Enforces max connections per user; closes oldest on overflow.
    */
   addConnection(userId: string, controller: ReadableStreamDefaultController): SSEConnection | null {
+    if (this.shuttingDown) return null;
     // Enforce global connection limit
     if (this.getConnectionCount() >= MAX_TOTAL_CONNECTIONS) {
       logger.warn({ userId, total: MAX_TOTAL_CONNECTIONS }, 'Global SSE connection limit reached');
@@ -178,6 +180,7 @@ class SSEService {
    * Close all SSE connections (called during graceful shutdown).
    */
   closeAll(): void {
+    this.shuttingDown = true;
     const encoder = new TextEncoder();
     const shutdownMsg = encoder.encode('event: server-shutdown\ndata: {}\n\n');
 
@@ -235,6 +238,11 @@ class SSEService {
         const dead: SSEConnection[] = [];
         for (const conn of conns) {
           try {
+            if (isBackedUp(conn)) {
+              conn.controller.close();
+              dead.push(conn);
+              continue;
+            }
             conn.controller.enqueue(heartbeat);
           } catch {
             dead.push(conn);

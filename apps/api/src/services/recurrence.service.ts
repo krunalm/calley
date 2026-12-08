@@ -3,7 +3,7 @@ import rruleLib from 'rrule';
 import { AppError } from '../lib/errors';
 import { logger } from '../lib/logger';
 
-const { RRule, RRuleSet } = rruleLib;
+const { RRule } = rruleLib;
 
 // ─── Types ──────────────────────────────────────────────────────────
 
@@ -209,23 +209,16 @@ export class RecurrenceService {
         continue;
       }
 
-      // Recurring parent: expand into instances
-      const instances = this.expandSingleSeries(event, startDate, endDate, exceptionMap);
-
-      if (instances.length > budgetRemaining) {
-        logger.warn(
-          {
-            eventId: event.id,
-            dropped: instances.length - budgetRemaining,
-            totalInstances: instances.length,
-          },
-          'Recurring event expansion truncated at the per-response instance budget',
-        );
-      }
-
-      const allowed = instances.slice(0, Math.max(0, budgetRemaining));
-      budgetRemaining -= allowed.length;
-      result.push(...allowed);
+      if (budgetRemaining === 0) continue;
+      const instances = this.expandSingleSeries(
+        event,
+        startDate,
+        endDate,
+        exceptionMap,
+        Math.min(MAX_INSTANCES_PER_SERIES, budgetRemaining),
+      );
+      budgetRemaining -= instances.length;
+      result.push(...instances);
     }
 
     return result;
@@ -275,6 +268,7 @@ export class RecurrenceService {
         continue;
       }
 
+      if (budgetRemaining === 0) continue;
       const dueAt = new Date(task.dueAt);
 
       let rrule: InstanceType<typeof RRule>;
@@ -288,41 +282,15 @@ export class RecurrenceService {
         continue;
       }
 
-      const rruleSet = new RRuleSet();
-      rruleSet.rrule(new RRule({ ...rrule.origOptions, dtstart: dueAt }));
-
-      const exDateSet = new Set<string>();
-      for (const exDateStr of task.exDates) {
-        const exDate = new Date(exDateStr);
-        rruleSet.exdate(exDate);
-        const truncated = new Date(exDate);
-        truncated.setMilliseconds(0);
-        exDateSet.add(truncated.toISOString());
-      }
-
-      const occurrences = rruleSet.between(dueAt, endDate, true);
-
+      const rule = new RRule({ ...rrule.origOptions, dtstart: dueAt });
+      const excluded = new Set(task.exDates.map((d) => Math.floor(Date.parse(d) / 1000)));
       let expanded = 0;
-      for (const occurrence of occurrences) {
-        if (expanded >= budgetRemaining) {
-          logger.warn(
-            { taskId: task.id },
-            'Recurring task expansion truncated at the per-response instance budget',
-          );
-          break;
-        }
-
-        // Truncate milliseconds so instance dates key identically to the
-        // exDates stored on the parent and to `originalDate` on exceptions.
-        occurrence.setMilliseconds(0);
-        const occurrenceMs = occurrence.getTime();
-
-        // Point event: in range iff start <= due < end
-        if (occurrenceMs < startMs || occurrenceMs >= endMs) continue;
-
-        const instanceDate = occurrence.toISOString();
-        if (exDateSet.has(instanceDate)) continue;
-
+      rule.between(startDate, endDate, true, (date) => {
+        if (expanded >= budgetRemaining) return false;
+        const seconds = Math.floor(date.getTime() / 1000);
+        const occurrenceMs = seconds * 1000;
+        if (occurrenceMs < startMs || occurrenceMs >= endMs || excluded.has(seconds)) return true;
+        const instanceDate = new Date(occurrenceMs).toISOString();
         result.push({
           ...task,
           dueAt: instanceDate,
@@ -330,7 +298,8 @@ export class RecurrenceService {
           instanceDate,
         });
         expanded++;
-      }
+        return true;
+      });
 
       budgetRemaining -= expanded;
     }
@@ -392,6 +361,7 @@ export class RecurrenceService {
     start: Date,
     end: Date,
     exceptionMap: Map<string, ExceptionOverride>,
+    limit: number,
   ): ExpandedInstance[] {
     const eventStartAt = new Date(parent.startAt);
     const eventEndAt = new Date(parent.endAt);
@@ -417,48 +387,22 @@ export class RecurrenceService {
       return [];
     }
 
-    // Create an RRuleSet to support exDates
-    const rruleSet = new RRuleSet();
-
-    // Re-create the RRule with the event's dtstart
-    const rruleWithStart = new RRule({
-      ...rrule.origOptions,
-      dtstart: eventStartAt,
-    });
-    rruleSet.rrule(rruleWithStart);
-
-    // Add exDates
-    const exDateSet = new Set<string>();
-    for (const exDateStr of parent.exDates) {
-      const exDate = new Date(exDateStr);
-      rruleSet.exdate(exDate);
-      exDateSet.add(exDate.toISOString());
-    }
-
-    // Shift the between window back by event duration so we catch occurrences
-    // that start before the query range but whose duration extends into it.
+    const rule = new RRule({ ...rrule.origOptions, dtstart: eventStartAt });
+    const excluded = new Set(parent.exDates.map((d) => Math.floor(Date.parse(d) / 1000)));
     const windowStart = new Date(start.getTime() - duration);
-    const occurrences = rruleSet.between(windowStart, end, true);
-
-    // Cap at MAX_INSTANCES_PER_SERIES
-    const cappedOccurrences = occurrences.slice(0, MAX_INSTANCES_PER_SERIES);
-
-    if (occurrences.length > MAX_INSTANCES_PER_SERIES) {
-      logger.warn(
-        {
-          eventId: parent.id,
-          totalOccurrences: occurrences.length,
-          capped: MAX_INSTANCES_PER_SERIES,
-        },
-        'Recurring event expansion capped at maximum instances',
-      );
-    }
-
     const startMs = start.getTime();
     const endMs = end.getTime();
     const instances: ExpandedInstance[] = [];
 
-    for (const occurrence of cappedOccurrences) {
+    rule.between(windowStart, end, true, (date) => {
+      if (instances.length >= limit) {
+        logger.warn(
+          { eventId: parent.id },
+          'Recurring event expansion capped at maximum instances',
+        );
+        return false;
+      }
+      const occurrence = new Date(date);
       // Truncate before deriving the end, not after. `instanceDate` is
       // millisecond-truncated to match how exception dates are keyed, so
       // computing the end from the untruncated value stretched every instance
@@ -470,14 +414,13 @@ export class RecurrenceService {
       // Filter to only occurrences that actually overlap the requested range:
       // occurrence starts before range end AND occurrence+duration ends after range start
       if (occurrenceMs >= endMs || instanceEndMs <= startMs) {
-        continue;
+        return true;
       }
 
       const instanceDate = occurrence.toISOString();
 
-      // Skip if this occurrence is in exDates (double check in case rruleSet missed it)
-      if (exDateSet.has(instanceDate)) {
-        continue;
+      if (excluded.has(occurrenceMs / 1000)) {
+        return true;
       }
 
       // Calculate instance start and end based on occurrence date
@@ -504,12 +447,13 @@ export class RecurrenceService {
         const overriddenStartMs = new Date(instance.startAt).getTime();
         const overriddenEndMs = new Date(instance.endAt).getTime();
         if (overriddenStartMs >= endMs || overriddenEndMs <= startMs) {
-          continue;
+          return true;
         }
       }
 
       instances.push(instance);
-    }
+      return true;
+    });
 
     return instances;
   }

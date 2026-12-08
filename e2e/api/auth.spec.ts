@@ -314,6 +314,7 @@ test.describe('API — session lifecycle', () => {
     const sessions = (await res.json()) as { id: string; isCurrent: boolean }[];
     expect(sessions.length).toBeGreaterThanOrEqual(1);
     expect(sessions.filter((s) => s.isCurrent)).toHaveLength(1);
+    expect(sessions.map((s) => s.id)).not.toContain(await api.sessionCookie());
   });
 
   test('a second login shows up as an additional session', async ({ api, credentials }) => {

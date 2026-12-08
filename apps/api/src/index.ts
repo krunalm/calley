@@ -26,6 +26,8 @@ async function start() {
     logger.warn('Redis not available — rate limiting and reminders will be disabled');
   }
 
+  if (shuttingDown) return;
+
   // Initialize BullMQ workers and re-enqueue missed reminders
   try {
     await initializeJobProcessing();
@@ -33,6 +35,8 @@ async function start() {
     logger.warn({ err }, 'Failed to initialize job processing — reminders will be disabled');
   }
 
+  // A termination signal may arrive while startup awaits the queue or database.
+  if (shuttingDown) return;
   server = serve(
     {
       fetch: app.fetch,
@@ -80,14 +84,12 @@ async function shutdown(signal: string) {
           resolve();
         }
       });
+      sseService.closeAll();
     });
     logger.info('HTTP server closed');
   } catch (err) {
     logger.error({ err }, 'Error closing HTTP server');
   }
-
-  // Close all SSE connections
-  sseService.closeAll();
 
   // Close BullMQ workers and queues (before Redis disconnect)
   try {

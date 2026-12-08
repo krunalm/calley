@@ -148,13 +148,12 @@ test.describe('API — search', () => {
       });
     }
 
-    // The limit is a combined budget: the service gives each of events and
-    // tasks ceil(limit / 2), so limit=2 caps events at 1 even though 6 match.
+    // Only events match, so they may use the entire combined budget.
     const res = await api.get('/search', { q: token, limit: 2 });
     expect(res.status()).toBe(200);
 
     const results = (await res.json()) as SearchResults;
-    expect(results.events).toHaveLength(1);
+    expect(results.events).toHaveLength(2);
   });
 
   test('returns more results as the limit grows', async ({ api, category }) => {
@@ -170,7 +169,7 @@ test.describe('API — search', () => {
 
     const res = await api.get('/search', { q: token, limit: 8 });
     const results = (await res.json()) as SearchResults;
-    expect(results.events).toHaveLength(4);
+    expect(results.events).toHaveLength(6);
   });
 
   test('rejects a query shorter than two characters', async ({ api }) => {
@@ -449,6 +448,35 @@ test.describe('API — push subscriptions', () => {
       auth: 'auth',
     });
     expect(res.status()).toBe(400);
+  });
+
+  test('keeps the newest 20 devices across concurrent registrations', async ({ api }) => {
+    const register = (id: number) =>
+      api.post('/push-subscriptions', {
+        endpoint: `https://fcm.googleapis.com/fcm/send/test-${id}`,
+        p256dh: 'test-key',
+        auth: 'test-auth',
+      });
+    for (let i = 0; i < 19; i++) expect((await register(i)).status()).toBe(201);
+    const registrations = await Promise.all([register(19), register(20)]);
+    expect(registrations.map((r) => r.status())).toEqual([201, 201]);
+    const subscriptions = (await (await api.get('/push-subscriptions')).json()) as {
+      endpoint: string;
+    }[];
+    expect(subscriptions).toHaveLength(20);
+    expect(subscriptions.map((s) => s.endpoint.split('/').pop())).toEqual(
+      expect.arrayContaining(['test-19', 'test-20']),
+    );
+  });
+
+  test('declines a subscription outside configured push providers', async ({ api }) => {
+    const res = await api.post('/push-subscriptions', {
+      endpoint: 'https://example.com/notifications',
+      p256dh: 'test-key',
+      auth: 'test-auth',
+    });
+    expect(res.status()).toBe(422);
+    expect(await (await api.get('/push-subscriptions')).json()).toEqual([]);
   });
 
   test('push subscriptions require authentication', async ({ anonApi }) => {

@@ -12,10 +12,14 @@ import {
   useUpdateCategory,
 } from '@/hooks/use-categories';
 import { useKeyboardShortcuts } from '@/hooks/use-keyboard-shortcuts';
+import { useSSE } from '@/hooks/use-sse';
 import { useTimezoneChange } from '@/hooks/use-timezone-change';
 import { queryKeys } from '@/lib/query-keys';
+import { useCalendarStore } from '@/stores/calendar-store';
+import { useUIStore } from '@/stores/ui-store';
 
 import type { QueryClient } from '@tanstack/react-query';
+import type { ReactNode } from 'react';
 
 // Lazy load global overlays — they aren't needed until user interaction
 const LazyEventDrawer = lazy(() =>
@@ -35,6 +39,14 @@ const LazyTaskPanel = lazy(() =>
 const LazyTaskDrawer = lazy(() =>
   import('@/components/tasks/TaskDrawer').then((m) => ({ default: m.TaskDrawer })),
 );
+
+// Keep each overlay mounted after first use so filters, exit animations and
+// focus restoration survive closing it. Closed overlays cost no initial fetch.
+function LoadOnFirstOpen({ open, children }: { open: boolean; children: ReactNode }) {
+  const [opened, setOpened] = useState(open);
+  if (open && !opened) setOpened(true);
+  return open || opened ? <Suspense fallback={null}>{children}</Suspense> : null;
+}
 
 export const Route = createFileRoute('/_app')({
   beforeLoad: async ({ context }) => {
@@ -70,6 +82,10 @@ export default function AppLayout() {
   const updateCategory = useUpdateCategory();
   const deleteCategory = useDeleteCategory();
 
+  const panelOpen = useCalendarStore((s) => s.isTaskPanelOpen);
+  const eventOpen = useUIStore((s) => s.eventDrawer.open);
+  const taskOpen = useUIStore((s) => s.taskDrawer.open);
+  const searchOpen = useUIStore((s) => s.searchOpen);
   const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
 
   const handleToggleShortcutsHelp = useCallback(() => {
@@ -81,6 +97,7 @@ export default function AppLayout() {
 
   // Detect timezone changes (travel, DST transitions) and refresh data
   useTimezoneChange();
+  useSSE();
 
   const handleCreateCategory = useCallback(
     (data: { name: string; color: string }) => {
@@ -135,18 +152,24 @@ export default function AppLayout() {
         </main>
 
         {/* Task panel — renders next to main content */}
-        <Suspense fallback={null}>
+        <LoadOnFirstOpen open={panelOpen}>
           <LazyTaskPanel />
-        </Suspense>
+        </LoadOnFirstOpen>
       </div>
 
       {/* Global overlays — lazy loaded, rendered only when needed */}
-      <Suspense fallback={null}>
+      <LoadOnFirstOpen open={eventOpen}>
         <LazyEventDrawer />
+      </LoadOnFirstOpen>
+      <LoadOnFirstOpen open={taskOpen}>
         <LazyTaskDrawer />
+      </LoadOnFirstOpen>
+      <LoadOnFirstOpen open={searchOpen}>
         <LazySearchModal />
+      </LoadOnFirstOpen>
+      <LoadOnFirstOpen open={shortcutsHelpOpen}>
         <LazyKeyboardShortcutsHelp open={shortcutsHelpOpen} onOpenChange={setShortcutsHelpOpen} />
-      </Suspense>
+      </LoadOnFirstOpen>
     </div>
   );
 }

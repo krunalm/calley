@@ -1,4 +1,4 @@
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, ne, sql } from 'drizzle-orm';
 import { sendNotification, setVapidDetails } from 'web-push';
 
 import { db } from '../db';
@@ -32,6 +32,22 @@ if (VAPID_PUBLIC_KEY && VAPID_PRIVATE_KEY) {
  * the oldest are dropped — the browser in front of the user just registered.
  */
 const MAX_SUBSCRIPTIONS_PER_USER = 20;
+
+// A subscription is an outbound request destination, including on retries
+// using rows registered before endpoint validation was introduced.
+export function isTrustedPushEndpoint(endpoint: string): boolean {
+  const url = URL.parse(endpoint);
+  if (!url || url.protocol !== 'https:' || url.username || url.password || url.hash) return false;
+  const configured = process.env.PUSH_ALLOWED_ORIGINS?.split(',').map((origin) => origin.trim());
+  if (configured?.includes(url.origin)) return true;
+  if (url.port) return false;
+  return (
+    ['fcm.googleapis.com', 'android.googleapis.com'].includes(url.hostname) ||
+    ['push.services.mozilla.com', 'push.apple.com', 'notify.windows.com'].some(
+      (domain) => url.hostname === domain || url.hostname.endsWith(`.${domain}`),
+    )
+  );
+}
 
 // ─── Types ──────────────────────────────────────────────────────────
 
@@ -76,78 +92,36 @@ export class PushSubscriptionService {
     userId: string,
     data: CreatePushSubscriptionInput,
   ): Promise<PushSubscriptionResponse> {
-    // Check if endpoint already exists for this user
-    const existing = await db.query.userPushSubscriptions.findFirst({
-      where: and(
-        eq(userPushSubscriptions.userId, userId),
-        eq(userPushSubscriptions.endpoint, data.endpoint),
-      ),
-    });
-
-    if (existing) {
-      // Update the keys (they may have been rotated)
-      const [updated] = await db
-        .update(userPushSubscriptions)
-        .set({
-          p256dh: data.p256dh,
-          auth: data.auth,
-          userAgent: data.userAgent ?? null,
-        })
-        .where(eq(userPushSubscriptions.id, existing.id))
-        .returning();
-
-      logger.info({ userId, subscriptionId: updated.id }, 'Push subscription updated');
-      return toResponse(updated as PushSubscriptionRow);
+    if (!isTrustedPushEndpoint(data.endpoint)) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'Unsupported push service origin');
     }
-
-    await this.evictOldestOverCap(userId);
-
-    // Upsert rather than plain insert. The lookup above is advisory: a browser
-    // that retries its registration can put two requests past it at once, and
-    // with the (user_id, endpoint) unique index in place the loser would fail
-    // on the constraint and return a 500 for a subscription that now exists.
-    // Conflicting on the same columns the index covers makes the documented
-    // update-or-create behaviour hold under concurrency.
-    const [created] = await db
-      .insert(userPushSubscriptions)
-      .values({
-        userId,
-        endpoint: data.endpoint,
-        p256dh: data.p256dh,
-        auth: data.auth,
-        userAgent: data.userAgent ?? null,
-      })
-      .onConflictDoUpdate({
-        target: [userPushSubscriptions.userId, userPushSubscriptions.endpoint],
-        set: {
-          p256dh: data.p256dh,
-          auth: data.auth,
-          userAgent: data.userAgent ?? null,
-        },
-      })
-      .returning();
-
-    logger.info({ userId, subscriptionId: created.id }, 'Push subscription created');
-    return toResponse(created as PushSubscriptionRow);
-  }
-
-  /**
-   * Make room for one more subscription by dropping the user's oldest.
-   */
-  private async evictOldestOverCap(userId: string): Promise<void> {
-    const existing = await db.query.userPushSubscriptions.findMany({
-      where: eq(userPushSubscriptions.userId, userId),
-      orderBy: (subscription, { asc }) => [asc(subscription.createdAt), asc(subscription.id)],
-      columns: { id: true },
+    const row = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`);
+      const keys = { p256dh: data.p256dh, auth: data.auth, userAgent: data.userAgent ?? null };
+      const [registered] = await tx
+        .insert(userPushSubscriptions)
+        .values({ userId, endpoint: data.endpoint, ...keys })
+        .onConflictDoUpdate({
+          target: [userPushSubscriptions.userId, userPushSubscriptions.endpoint],
+          set: keys,
+        })
+        .returning();
+      // Retain the current device even when it is re-registering an old row.
+      const excess = tx
+        .select({ id: userPushSubscriptions.id })
+        .from(userPushSubscriptions)
+        .where(
+          and(
+            eq(userPushSubscriptions.userId, userId),
+            ne(userPushSubscriptions.id, registered.id),
+          ),
+        )
+        .orderBy(desc(userPushSubscriptions.createdAt), desc(userPushSubscriptions.id))
+        .offset(MAX_SUBSCRIPTIONS_PER_USER - 1);
+      await tx.delete(userPushSubscriptions).where(inArray(userPushSubscriptions.id, excess));
+      return registered;
     });
-
-    const excess = existing.length - (MAX_SUBSCRIPTIONS_PER_USER - 1);
-    if (excess <= 0) return;
-
-    const doomed = existing.slice(0, excess).map((subscription) => subscription.id);
-    await db.delete(userPushSubscriptions).where(inArray(userPushSubscriptions.id, doomed));
-
-    logger.info({ userId, evicted: doomed.length }, 'Evicted oldest push subscriptions over cap');
+    return toResponse(row);
   }
 
   /**
@@ -210,6 +184,10 @@ export class PushSubscriptionService {
 
     await Promise.allSettled(
       subscriptions.map(async (sub) => {
+        if (!isTrustedPushEndpoint(sub.endpoint)) {
+          logger.warn({ subscriptionId: sub.id }, 'Skipping untrusted push service');
+          return;
+        }
         try {
           await sendNotification(
             {
@@ -220,6 +198,7 @@ export class PushSubscriptionService {
               },
             },
             payloadStr,
+            { timeout: 10_000 },
           );
         } catch (err: unknown) {
           const statusCode = (err as { statusCode?: number }).statusCode;
@@ -228,7 +207,7 @@ export class PushSubscriptionService {
             expired.push(sub.id);
             logger.info({ subscriptionId: sub.id }, 'Push subscription expired, removing');
           } else {
-            logger.warn({ err, subscriptionId: sub.id }, 'Failed to send push notification');
+            logger.warn({ statusCode, subscriptionId: sub.id }, 'Failed to send push notification');
           }
         }
       }),

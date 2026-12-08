@@ -178,6 +178,16 @@ describe('rateLimit', () => {
     expect(res.headers.get('X-RateLimit-Remaining')).toBe('2');
   });
 
+  it('requires a valid counter for credential operations', async () => {
+    const app = makeApp({ ...BASE, failClosed: true });
+    multi.exec.mockRejectedValueOnce(new Error('Redis unavailable')).mockResolvedValueOnce(null);
+    for (let i = 0; i < 2; i++) {
+      const res = await app.request('/');
+      expect(res.status).toBe(503);
+      expect(res.headers.get('Retry-After')).toBe('5');
+    }
+  });
+
   it('lets requests through when Redis returns an unexpected shape', async () => {
     multi.exec.mockResolvedValue([
       [null, 0],

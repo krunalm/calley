@@ -89,7 +89,7 @@ export const EventPill = memo(function EventPill({
         aria-label={`${event.title}, ${timeLabel}. Shift+Enter to move with keyboard.`}
       >
         {!event.isAllDay && (
-          <span className="shrink-0 font-mono text-[10px] text-[var(--muted-foreground)]">
+          <span className="hidden shrink-0 font-mono text-[10px] sm:inline text-[var(--muted-foreground)]">
             {formatInTimeZone(parseISO(event.startAt), userTimezone, 'h:mm')}
           </span>
         )}

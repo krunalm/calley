@@ -26,6 +26,8 @@ test.describe('UI — accessibility landmarks', () => {
   test('exposes a banner, navigation and main landmark', async ({ authedPage }) => {
     await expect(authedPage.locator('header')).toBeVisible();
     await expect(authedPage.locator('#main-content')).toBeVisible();
+    if ((authedPage.viewportSize()?.width ?? 1280) < 1024)
+      await authedPage.getByRole('button', { name: /toggle sidebar/i }).click();
     await expect(authedPage.locator('[aria-label="Sidebar"]')).toBeVisible();
   });
 
@@ -174,6 +176,8 @@ test.describe('UI — responsive layout', () => {
   test('the sidebar renders as an overlay on mobile', async ({ authedPage }) => {
     await authedPage.setViewportSize({ width: 390, height: 844 });
     await authedPage.reload();
+    await expect(authedPage.locator('[aria-label="Sidebar"]').getByText('Personal')).toBeHidden();
+    await authedPage.getByRole('button', { name: /toggle sidebar/i }).click();
 
     const sidebar = authedPage.locator('[aria-label="Sidebar"]');
     await expect(sidebar.getByText('Personal')).toBeVisible({ timeout: 20_000 });
@@ -186,6 +190,8 @@ test.describe('UI — responsive layout', () => {
   test('the backdrop closes the mobile sidebar', async ({ authedPage }) => {
     await authedPage.setViewportSize({ width: 390, height: 844 });
     await authedPage.reload();
+    await expect(authedPage.locator('[aria-label="Sidebar"]').getByText('Personal')).toBeHidden();
+    await authedPage.getByRole('button', { name: /toggle sidebar/i }).click();
 
     const contents = authedPage.locator('[aria-label="Sidebar"]').getByText('Personal');
     await expect(contents).toBeVisible({ timeout: 20_000 });
@@ -197,6 +203,8 @@ test.describe('UI — responsive layout', () => {
   test('the hamburger toggles the mobile sidebar both ways', async ({ authedPage }) => {
     await authedPage.setViewportSize({ width: 390, height: 844 });
     await authedPage.reload();
+    await expect(authedPage.locator('[aria-label="Sidebar"]').getByText('Personal')).toBeHidden();
+    await authedPage.getByRole('button', { name: /toggle sidebar/i }).click();
 
     const contents = authedPage.locator('[aria-label="Sidebar"]').getByText('Personal');
     const hamburger = authedPage.getByRole('button', { name: /toggle sidebar/i }).first();
@@ -214,6 +222,8 @@ test.describe('UI — responsive layout', () => {
   test('the topbar stays usable while the mobile sidebar is open', async ({ authedPage }) => {
     await authedPage.setViewportSize({ width: 390, height: 844 });
     await authedPage.reload();
+    await expect(authedPage.locator('[aria-label="Sidebar"]').getByText('Personal')).toBeHidden();
+    await authedPage.getByRole('button', { name: /toggle sidebar/i }).click();
     await expect(authedPage.locator('[aria-label="Sidebar"]').getByText('Personal')).toBeVisible({
       timeout: 20_000,
     });
@@ -239,15 +249,16 @@ test.describe('UI — responsive layout', () => {
     await expect(authedPage.locator('[aria-label="Agenda view"]')).toBeVisible();
   });
 
-  test('the page does not scroll horizontally on mobile', async ({ authedPage }) => {
-    await authedPage.setViewportSize({ width: 390, height: 844 });
-    await authedPage.reload();
-
-    const overflows = await authedPage.evaluate(
-      () => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
-    );
-    expect(overflows).toBe(false);
-  });
+  for (const width of [320, 390, 640, 820]) {
+    test(`fits the header within a ${width}px viewport`, async ({ authedPage }) => {
+      await authedPage.setViewportSize({ width, height: 844 });
+      await expect(authedPage.getByRole('button', { name: /user menu/i })).toBeInViewport();
+      const overflow = await authedPage.evaluate(
+        () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      );
+      expect(overflow).toBeLessThanOrEqual(1);
+    });
+  }
 
   test('renders at a tablet width', async ({ authedPage }) => {
     await authedPage.setViewportSize({ width: 820, height: 1180 });
@@ -343,9 +354,6 @@ test.describe('UI — resilience', () => {
     authedPage.on('pageerror', (err) => errors.push(err.message));
 
     await authedPage.reload();
-    if ((authedPage.viewportSize()?.width ?? 1280) < 1024) {
-      await authedPage.getByRole('button', { name: /toggle sidebar/i }).click();
-    }
     const views =
       (authedPage.viewportSize()?.width ?? 1280) < 1024
         ? ['Day', 'Agenda']

@@ -1,10 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../../lib/logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
-import { MAX_QUEUE_BACKLOG_BYTES, sseService } from '../sse.service';
+import { MAX_QUEUE_BACKLOG_BYTES, SSEService } from '../sse.service';
 
 const USER = 'user-1';
 
@@ -26,8 +26,14 @@ function makeStream() {
 }
 
 describe('SSEService', () => {
+  let sseService: SSEService;
   beforeEach(() => {
+    vi.useFakeTimers();
+    sseService = new SSEService();
+  });
+  afterEach(() => {
     sseService.closeAll();
+    vi.useRealTimers();
   });
 
   it('registers and releases a connection', () => {
@@ -107,11 +113,20 @@ describe('SSEService', () => {
     expect(sseService.getConnectionCount()).toBe(1);
   });
 
+  it('drops stalled streams on heartbeat even without application events', () => {
+    const { controller } = makeStream();
+    sseService.addConnection(USER, controller);
+    controller.enqueue(new Uint8Array(MAX_QUEUE_BACKLOG_BYTES));
+    vi.advanceTimersByTime(30_000);
+    expect(sseService.getConnectionCount()).toBe(0);
+  });
+
   it('closes every connection on shutdown', () => {
     sseService.addConnection(USER, makeStream().controller);
     sseService.addConnection('user-2', makeStream().controller);
 
     sseService.closeAll();
+    expect(sseService.addConnection(USER, makeStream().controller)).toBeNull();
 
     expect(sseService.getConnectionCount()).toBe(0);
   });

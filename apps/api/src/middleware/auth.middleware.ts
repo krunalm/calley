@@ -92,8 +92,8 @@ export const authMiddleware: MiddlewareHandler<{ Variables: AppVariables }> = as
       .set({ lastActiveAt: new Date() })
       .where(eq(sessions.id, session.id))
       .execute()
-      .catch((err) => {
-        logger.warn({ err, sessionId: session.id }, 'Failed to update session lastActiveAt');
+      .catch(() => {
+        logger.warn({ userId: user.id }, 'Failed to update session lastActiveAt');
       });
   }
 

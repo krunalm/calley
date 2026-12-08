@@ -959,7 +959,7 @@ export class AuthService {
     });
 
     return userSessions.map((s) => ({
-      id: s.id,
+      id: hashToken(s.id),
       userAgent: s.userAgent,
       ipAddress: s.ipAddress, // Already hashed when stored
       lastActiveAt: s.lastActiveAt,
@@ -976,7 +976,7 @@ export class AuthService {
     currentSessionId: string,
     targetSessionId: string,
   ): Promise<void> {
-    if (targetSessionId === currentSessionId) {
+    if (targetSessionId === hashToken(currentSessionId)) {
       throw new AppError(
         400,
         'VALIDATION_ERROR',
@@ -984,18 +984,18 @@ export class AuthService {
       );
     }
 
-    // Verify the session belongs to this user
-    const targetSession = await db.query.sessions.findFirst({
-      where: and(eq(sessions.id, targetSessionId), eq(sessions.userId, userId)),
+    // Session IDs are high-entropy bearer secrets. Expose only their digest.
+    const candidates = await db.query.sessions.findMany({
+      columns: { id: true },
+      where: eq(sessions.userId, userId),
     });
-
-    if (!targetSession) {
+    const target = candidates.find((s) => hashToken(s.id) === targetSessionId);
+    if (!target) {
       throw new AppError(404, 'NOT_FOUND', 'Session not found');
     }
 
-    await lucia.invalidateSession(targetSessionId);
-
-    logger.info({ userId, revokedSessionId: targetSessionId }, 'Session revoked');
+    await lucia.invalidateSession(target.id);
+    logger.info({ userId }, 'Session revoked');
   }
 
   /**

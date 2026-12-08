@@ -69,7 +69,7 @@ export const useCalendarStore = create<CalendarStore>((set, get) => ({
   viewDirection: 1,
   selectedItemId: null,
   isTaskPanelOpen: false,
-  isSidebarOpen: true,
+  isSidebarOpen: typeof window === 'undefined' || window.innerWidth >= 1024,
   hiddenCategoryIds: loadHiddenCategories(),
 
   setView: (view) => {

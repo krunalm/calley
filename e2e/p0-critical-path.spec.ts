@@ -79,7 +79,6 @@ test.describe('P0 — Critical Path', () => {
     // visible agenda view so the created event can be opened and edited there.
     if ((page.viewportSize()?.width ?? 1280) < 640) {
       await page.getByRole('tab', { name: /agenda/i }).click();
-      await page.getByRole('button', { name: /toggle sidebar/i }).click();
     }
 
     // 2. Verify the event appears

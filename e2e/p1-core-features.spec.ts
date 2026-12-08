@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 
-import { createTestUser, signup } from './helpers';
+import { calendarEvent, createTestUser, signup } from './helpers';
 
 /**
  * P1 — Core feature E2E tests.
@@ -38,7 +38,7 @@ test.describe('P1 — Core Features', () => {
     await drawer.waitFor({ state: 'hidden', timeout: 5_000 }).catch(() => {});
 
     // Find the event pill
-    const eventPill = page.getByRole('button', { name: /^Draggable Event,/ });
+    const eventPill = calendarEvent(page, 'Draggable Event');
     await expect(eventPill).toBeVisible({ timeout: 10_000 });
 
     // Capture position before drag
@@ -87,7 +87,7 @@ test.describe('P1 — Core Features', () => {
     await page.getByRole('button', { name: /^create$/i }).click();
     await drawer.waitFor({ state: 'hidden', timeout: 5_000 }).catch(() => {});
 
-    const eventPill = page.getByRole('button', { name: /^Searchable Meeting,/ });
+    const eventPill = calendarEvent(page, 'Searchable Meeting');
     await expect(eventPill).toBeVisible({ timeout: 10_000 });
 
     // Open search dialog — CI runs on Linux so use Control+k

@@ -1,6 +1,14 @@
 import { expect, test } from '@playwright/test';
 
-import { createEvent, createTask, createTestUser, login, logout, signup } from './helpers';
+import {
+  calendarEvent,
+  createEvent,
+  createTask,
+  createTestUser,
+  login,
+  logout,
+  signup,
+} from './helpers';
 
 /**
  * P0 — Critical path E2E tests.
@@ -23,7 +31,7 @@ test.describe('P0 — Critical Path', () => {
     await createEvent(page, { title: 'My First Event' });
 
     // 3. Verify the event appears in the calendar view
-    const eventPill = page.getByRole('button', { name: /^My First Event,/ });
+    const eventPill = calendarEvent(page, 'My First Event');
     await expect(eventPill).toBeVisible({ timeout: 10_000 });
   });
 

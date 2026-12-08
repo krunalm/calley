@@ -1,6 +1,6 @@
 import { expect } from '@playwright/test';
 
-import type { Page } from '@playwright/test';
+import type { Locator, Page } from '@playwright/test';
 
 /**
  * Shared test helpers for Calley E2E tests.
@@ -102,6 +102,18 @@ export async function ensureTaskPanelOpen(page: Page) {
 }
 
 // ─── Event Helpers ──────────────────────────────────────────────────
+
+/**
+ * Locate a rendered event in the calendar grid by title.
+ *
+ * Each event pill/block is a draggable wrapper (dnd-kit gives it
+ * role="button") around the real <button data-event-id>, and a reminder
+ * toast can repeat the title elsewhere on the page. The inner button is the
+ * one element that is unique per rendered event, so tests target it.
+ */
+export function calendarEvent(page: Page, title: string): Locator {
+  return page.locator('[data-event-id]').filter({ hasText: title });
+}
 
 /**
  * Create an event using the Create dropdown + EventDrawer form.

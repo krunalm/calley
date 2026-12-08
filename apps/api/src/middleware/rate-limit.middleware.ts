@@ -9,6 +9,7 @@ interface RateLimitOptions {
   limit: number;
   windowSeconds: number;
   keyPrefix: string;
+  failClosed?: boolean;
   keyFn?: (c: Parameters<MiddlewareHandler>[0]) => string;
 }
 
@@ -54,22 +55,25 @@ export function rateLimit(
       const results = await multi.exec();
       const rawCount = results?.[2]?.[1];
 
-      if (typeof rawCount !== 'number') {
-        // Redis returned unexpected result — allow request through
-        c.header('X-RateLimit-Limit', String(limit));
-        c.header('X-RateLimit-Remaining', String(limit));
-        await next();
-        return;
+      if (
+        !Number.isSafeInteger(rawCount) ||
+        typeof rawCount !== 'number' ||
+        rawCount < 1 ||
+        results?.some(([error]) => error)
+      ) {
+        throw new Error('Invalid rate limit counter');
       }
-
       count = rawCount;
     } catch (err) {
-      // Redis unavailable — degrade gracefully, allow request through
-      logger.warn({ err, keyPrefix }, 'Rate limit check failed, allowing request');
-      c.header('X-RateLimit-Limit', String(limit));
-      c.header('X-RateLimit-Remaining', String(limit));
-      await next();
-      return;
+      logger.warn({ err, keyPrefix }, 'Rate limit check unavailable');
+      if (options.failClosed) {
+        c.header('Retry-After', '5');
+        return c.json(
+          { error: { code: 'SERVICE_UNAVAILABLE', message: 'Please retry shortly' } },
+          503,
+        );
+      }
+      count = 0;
     }
 
     c.header('X-RateLimit-Limit', String(limit));

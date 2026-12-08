@@ -162,13 +162,15 @@ describe('SearchService', () => {
       expect(db.execute).toHaveBeenCalledTimes(3);
     });
 
-    it('should respect the limit parameter', async () => {
-      mockTsQuery("'meet':*", [makeEventRow()], [makeTaskRow()]);
-
-      await service.search(TEST_USER_ID, 'meeting', 10);
-
-      // tsquery build + event search + task search
-      expect(db.execute).toHaveBeenCalledTimes(3);
+    it('shares odd limits between types and fills unused slots', async () => {
+      const events = Array.from({ length: 3 }, () => makeEventRow());
+      const tasks = Array.from({ length: 3 }, () => makeTaskRow());
+      mockTsQuery('meet', events, tasks);
+      const mixed = await service.search(TEST_USER_ID, 'meeting', 3);
+      expect(mixed.events).toHaveLength(2);
+      expect(mixed.tasks).toHaveLength(1);
+      mockTsQuery('meet', [], tasks);
+      expect((await service.search(TEST_USER_ID, 'meeting', 3)).tasks).toHaveLength(3);
     });
 
     it('should log search execution details', async () => {
@@ -183,7 +185,6 @@ describe('SearchService', () => {
       expect(logger.info).toHaveBeenCalledWith(
         expect.objectContaining({
           userId: TEST_USER_ID,
-          query: 'standup',
           eventCount: 1,
           taskCount: 2,
         }),

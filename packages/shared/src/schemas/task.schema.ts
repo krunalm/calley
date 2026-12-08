@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { cuid2Schema, datetimeSchema, editScopeSchema } from './common.schema';
+import { cuid2Schema, datetimeSchema, editScopeSchema } from './common.schema.js';
 
 // ─── Priority & Status Enums ────────────────────────────────────────
 

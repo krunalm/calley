@@ -252,8 +252,29 @@ jobs:
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @calley/api db:migrate
+
       - run: pnpm build
       - run: pnpm test
+
+      - name: Build the self-hosted images
+        run: |
+          docker build -f apps/api/Dockerfile -t calley-api:ci .
+          docker build -f apps/web/Dockerfile -t calley-web:ci .
+
+      - name: Check production API readiness
+        env:
+          SESSION_SECRET: ci-only-session-secret-for-readiness-check
+          CORS_ORIGIN: https://calley.example
+          FRONTEND_URL: https://calley.example
+          COOKIE_DOMAIN: calley.example
+        run: |
+          docker run --detach --name calley-api-ci --network host \
+            -e DATABASE_URL -e REDIS_URL -e SESSION_SECRET -e CORS_ORIGIN \
+            -e FRONTEND_URL -e COOKIE_DOMAIN calley-api:ci
+          trap 'docker logs calley-api-ci; docker rm -f calley-api-ci' EXIT
+          curl --fail --retry 15 --retry-connrefused --retry-delay 1 --max-time 3 \
+            http://127.0.0.1:4000/api/v1/health/ready
 
   e2e-tests:
     name: E2E Tests

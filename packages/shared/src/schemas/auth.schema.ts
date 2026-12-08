@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { timezoneSchema } from './common.schema';
+import { timezoneSchema } from './common.schema.js';
 
 // ─── Signup ─────────────────────────────────────────────────────────
 

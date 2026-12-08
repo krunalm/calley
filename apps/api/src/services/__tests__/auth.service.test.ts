@@ -70,19 +70,6 @@ vi.mock('argon2', () => ({
   },
 }));
 
-// Mock node:crypto
-vi.mock('node:crypto', () => ({
-  createHash: vi.fn().mockReturnValue({
-    update: vi.fn().mockReturnThis(),
-    digest: vi.fn().mockReturnValue('abcdef1234567890abcdef1234567890'),
-  }),
-  randomBytes: vi.fn().mockReturnValue({
-    toString: vi
-      .fn()
-      .mockReturnValue('randomtoken1234567890abcdef1234567890abcdef1234567890abcdef12345678'),
-  }),
-}));
-
 import argon2 from 'argon2';
 
 import { db } from '../../db';
@@ -1035,8 +1022,9 @@ describe('AuthService', () => {
       const result = await service.listSessions(TEST_USER_ID, TEST_SESSION_ID);
 
       expect(result).toHaveLength(2);
-      const currentSession = result.find((s) => s.id === TEST_SESSION_ID);
-      const otherSession = result.find((s) => s.id === 'session_other_789');
+      const [currentSession, otherSession] = result;
+      expect(result.map((s) => s.id)).not.toContain(TEST_SESSION_ID);
+      expect(currentSession.id).not.toBe(otherSession.id);
       expect(currentSession?.isCurrent).toBe(true);
       expect(otherSession?.isCurrent).toBe(false);
     });
@@ -1047,16 +1035,21 @@ describe('AuthService', () => {
   describe('revokeSession', () => {
     it('should revoke a target session that is not the current one', async () => {
       const targetSession = makeSessionRow({ id: 'session_target_123' });
-      (db.query.sessions.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(targetSession);
+      (db.query.sessions.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([targetSession]);
+      const [listed] = await service.listSessions(TEST_USER_ID, TEST_SESSION_ID);
 
-      await service.revokeSession(TEST_USER_ID, TEST_SESSION_ID, 'session_target_123');
+      await service.revokeSession(TEST_USER_ID, TEST_SESSION_ID, listed.id);
 
       expect(lucia.invalidateSession).toHaveBeenCalledWith('session_target_123');
     });
 
     it('should throw VALIDATION_ERROR when trying to revoke current session', async () => {
+      vi.mocked(db.query.sessions.findMany).mockResolvedValue([
+        makeSessionRow({ id: TEST_SESSION_ID }),
+      ]);
+      const [listed] = await service.listSessions(TEST_USER_ID, TEST_SESSION_ID);
       await expect(
-        service.revokeSession(TEST_USER_ID, TEST_SESSION_ID, TEST_SESSION_ID),
+        service.revokeSession(TEST_USER_ID, TEST_SESSION_ID, listed.id),
       ).rejects.toMatchObject({
         statusCode: 400,
         code: 'VALIDATION_ERROR',

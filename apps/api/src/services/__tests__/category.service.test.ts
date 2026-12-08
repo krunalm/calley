@@ -15,6 +15,7 @@ vi.mock('../../db', () => {
     insert: vi.fn(),
     update: vi.fn(),
     delete: vi.fn(),
+    execute: vi.fn(),
     transaction: vi.fn(),
   };
 
@@ -90,19 +91,10 @@ function makeDefaultCategoryRow(overrides: Record<string, unknown> = {}) {
 
 // ─── Helpers for mocking chained Drizzle queries ────────────────────
 
-function mockSelectCountChain(countValue: number) {
+function mockCategoryStats(countValue: number, maxSort = -1) {
   const chain = {
     from: vi.fn().mockReturnThis(),
-    where: vi.fn().mockResolvedValue([{ value: countValue }]),
-  };
-  (db.select as ReturnType<typeof vi.fn>).mockReturnValueOnce(chain);
-  return chain;
-}
-
-function mockSelectMaxSortOrderChain(maxSort: number) {
-  const chain = {
-    from: vi.fn().mockReturnThis(),
-    where: vi.fn().mockResolvedValue([{ maxSort }]),
+    where: vi.fn().mockResolvedValue([{ value: countValue, maxSort }]),
   };
   (db.select as ReturnType<typeof vi.fn>).mockReturnValueOnce(chain);
   return chain;
@@ -111,6 +103,7 @@ function mockSelectMaxSortOrderChain(maxSort: number) {
 function mockInsertChain(result: unknown[]) {
   const chain = {
     values: vi.fn().mockReturnThis(),
+    onConflictDoNothing: vi.fn().mockReturnThis(),
     returning: vi.fn().mockResolvedValue(result),
   };
   (db.insert as ReturnType<typeof vi.fn>).mockReturnValue(chain);
@@ -224,17 +217,14 @@ describe('CategoryService', () => {
   // ─── createCategory ─────────────────────────────────────────────
 
   describe('createCategory', () => {
+    beforeEach(() => {
+      (db.transaction as ReturnType<typeof vi.fn>).mockImplementation((fn) => fn(db));
+    });
     it('should create a category successfully', async () => {
       const createdRow = makeCategoryRow();
 
       // Count returns less than max
-      mockSelectCountChain(5);
-      // No duplicate name found
-      (db.query.calendarCategories.findFirst as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
-        undefined,
-      );
-      // Max sort order query
-      mockSelectMaxSortOrderChain(0);
+      mockCategoryStats(5, 0);
       // Insert returns the created row
       mockInsertChain([createdRow]);
 
@@ -256,11 +246,8 @@ describe('CategoryService', () => {
 
     it('should throw CONFLICT when a category with the same name already exists', async () => {
       // Count returns less than max
-      mockSelectCountChain(3);
-      // Duplicate name found
-      (db.query.calendarCategories.findFirst as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
-        makeCategoryRow({ name: 'Work' }),
-      );
+      mockCategoryStats(3);
+      mockInsertChain([]);
 
       const promise = service.createCategory(TEST_USER_ID, { name: 'Work', color: '#c8522a' });
 
@@ -274,7 +261,7 @@ describe('CategoryService', () => {
 
     it('should throw CONFLICT when max categories limit is reached', async () => {
       // Count returns exactly the max
-      mockSelectCountChain(20);
+      mockCategoryStats(20);
 
       const promise = service.createCategory(TEST_USER_ID, {
         name: 'New Category',
@@ -291,7 +278,7 @@ describe('CategoryService', () => {
 
     it('should throw when category count exceeds max', async () => {
       // Count returns more than the max
-      mockSelectCountChain(25);
+      mockCategoryStats(25);
 
       await expect(
         service.createCategory(TEST_USER_ID, { name: 'Extra', color: '#ff0000' }),
@@ -304,13 +291,7 @@ describe('CategoryService', () => {
     it('should set sortOrder to 0 when the user has no existing categories', async () => {
       const createdRow = makeCategoryRow({ sortOrder: 0 });
 
-      mockSelectCountChain(0);
-      // No duplicate name
-      (db.query.calendarCategories.findFirst as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
-        undefined,
-      );
-      // Max sort order returns -1 (no existing categories)
-      mockSelectMaxSortOrderChain(-1);
+      mockCategoryStats(0, -1);
       // Insert
       mockInsertChain([createdRow]);
 
@@ -325,13 +306,7 @@ describe('CategoryService', () => {
     it('should compute the next sortOrder based on existing categories', async () => {
       const createdRow = makeCategoryRow({ sortOrder: 4 });
 
-      mockSelectCountChain(3);
-      // No duplicate name
-      (db.query.calendarCategories.findFirst as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
-        undefined,
-      );
-      // Max sort order is 3 among existing categories
-      mockSelectMaxSortOrderChain(3);
+      mockCategoryStats(3, 3);
       // Insert
       mockInsertChain([createdRow]);
 

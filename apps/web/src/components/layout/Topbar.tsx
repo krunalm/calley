@@ -14,7 +14,7 @@ export function Topbar() {
   const { toggleSearch } = useUIStore();
 
   return (
-    <header className="flex min-h-[60px] shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-1 sm:h-[60px] sm:flex-nowrap sm:py-0 sm:px-4">
+    <header className="flex min-h-[60px] shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border)] bg-[var(--surface)] px-3 py-1 lg:h-[60px] lg:flex-nowrap lg:py-0 sm:px-4">
       {/* Left: Hamburger + Logo */}
       <Button
         variant="ghost"
@@ -41,7 +41,7 @@ export function Topbar() {
       </span>
 
       {/* Center: Date Navigation + View Switcher */}
-      <div className="order-last flex w-full items-center justify-center gap-1 sm:order-none sm:w-auto sm:flex-1 sm:gap-4">
+      <div className="order-last flex w-full flex-wrap items-center justify-center gap-1 lg:order-none lg:w-auto lg:flex-1 lg:gap-4">
         <DateNavigator />
         <ViewSwitcher />
       </div>

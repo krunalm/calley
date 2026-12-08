@@ -67,9 +67,7 @@ export function Sidebar({
         }
         aria-label="Sidebar"
       >
-        <div
-          className={cn('flex-1 overflow-y-auto overflow-x-hidden', !isSidebarOpen && 'lg:hidden')}
-        >
+        <div className={cn('flex-1 overflow-y-auto overflow-x-hidden', !isSidebarOpen && 'hidden')}>
           <MiniCalendar />
           <Separator />
           <CalendarList

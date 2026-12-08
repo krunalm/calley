@@ -42,7 +42,9 @@ interface CategoryResponse {
 const UNIQUE_VIOLATION = '23505';
 
 function isUniqueViolation(err: unknown): boolean {
-  return typeof err === 'object' && err !== null && 'code' in err && err.code === UNIQUE_VIOLATION;
+  if (typeof err !== 'object' || !err) return false;
+  if ('code' in err && err.code === UNIQUE_VIOLATION) return true;
+  return err instanceof Error && err.cause !== undefined && isUniqueViolation(err.cause);
 }
 
 function toCategoryResponse(row: CategoryRow): CategoryResponse {
@@ -79,58 +81,37 @@ export class CategoryService {
    * Validates name uniqueness per user and enforces max 20 categories.
    */
   async createCategory(userId: string, data: CreateCategoryInput): Promise<CategoryResponse> {
-    // Check max categories limit
-    const [countResult] = await db
-      .select({ value: count() })
-      .from(calendarCategories)
-      .where(eq(calendarCategories.userId, userId));
+    const created = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`);
+      const [stats] = await tx
+        .select({
+          value: count(),
+          maxSort: sql<number>`COALESCE(MAX(${calendarCategories.sortOrder}), -1)`,
+        })
+        .from(calendarCategories)
+        .where(eq(calendarCategories.userId, userId));
+      if (stats.value >= MAX_CATEGORIES_PER_USER) {
+        throw new AppError(
+          422,
+          'CONFLICT',
+          `Maximum of ${MAX_CATEGORIES_PER_USER} categories allowed`,
+        );
+      }
 
-    if (countResult.value >= MAX_CATEGORIES_PER_USER) {
-      throw new AppError(
-        422,
-        'CONFLICT',
-        `Maximum of ${MAX_CATEGORIES_PER_USER} categories allowed`,
-      );
-    }
-
-    // Check name uniqueness for this user
-    const existing = await db.query.calendarCategories.findFirst({
-      where: and(eq(calendarCategories.userId, userId), eq(calendarCategories.name, data.name)),
-    });
-
-    if (existing) {
-      throw new AppError(409, 'CONFLICT', 'A category with this name already exists');
-    }
-
-    // Determine next sort order in a single query instead of fetching all rows
-    const [maxResult] = await db
-      .select({ maxSort: sql<number>`COALESCE(MAX(${calendarCategories.sortOrder}), -1)` })
-      .from(calendarCategories)
-      .where(eq(calendarCategories.userId, userId));
-    const nextSortOrder = (maxResult?.maxSort ?? -1) + 1;
-
-    // The pre-check above is advisory: two concurrent creates can both pass it,
-    // and only the unique index rejects the loser. Translate that rejection
-    // into the same 409 the pre-check produces instead of letting a constraint
-    // violation surface as a 500.
-    let created: typeof calendarCategories.$inferSelect;
-    try {
-      [created] = await db
+      const [row] = await tx
         .insert(calendarCategories)
         .values({
           userId,
           name: data.name,
           color: data.color,
           isDefault: false,
-          sortOrder: nextSortOrder,
+          sortOrder: stats.maxSort + 1,
         })
+        .onConflictDoNothing({ target: [calendarCategories.userId, calendarCategories.name] })
         .returning();
-    } catch (err) {
-      if (isUniqueViolation(err)) {
-        throw new AppError(409, 'CONFLICT', 'A category with this name already exists');
-      }
-      throw err;
-    }
+      if (!row) throw new AppError(409, 'CONFLICT', 'A category with this name already exists');
+      return row;
+    });
 
     logger.info({ userId, categoryId: created.id }, 'Category created');
 

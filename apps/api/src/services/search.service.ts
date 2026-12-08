@@ -86,22 +86,17 @@ export class SearchService {
       return { events: [], tasks: [] };
     }
 
-    const halfLimit = Math.ceil(limit / 2);
-
     const [eventRows, taskRows] = await Promise.all([
-      this.searchEvents(userId, tsQuery, halfLimit),
-      this.searchTasks(userId, tsQuery, halfLimit),
+      this.searchEvents(userId, tsQuery, limit),
+      this.searchTasks(userId, tsQuery, limit),
     ]);
 
-    logger.info(
-      { userId, query, eventCount: eventRows.length, taskCount: taskRows.length },
-      'Search executed',
-    );
+    const eventSlots = Math.max(Math.ceil(limit / 2), limit - taskRows.length);
+    const events = eventRows.slice(0, eventSlots);
+    const tasks = taskRows.slice(0, limit - events.length);
+    logger.info({ userId, eventCount: events.length, taskCount: tasks.length }, 'Search executed');
 
-    return {
-      events: eventRows,
-      tasks: taskRows,
-    };
+    return { events, tasks };
   }
 
   /**

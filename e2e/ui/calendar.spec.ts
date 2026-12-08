@@ -14,6 +14,12 @@ function topbar(page: Page) {
   return page.locator('header');
 }
 
+async function openSidebarOnMobile(page: Page) {
+  if ((page.viewportSize()?.width ?? 1280) < 1024) {
+    await page.getByRole('button', { name: /toggle sidebar/i }).click();
+  }
+}
+
 /** Blur any focused input so global keyboard shortcuts are live. */
 async function focusCalendar(page: Page) {
   await page.locator('body').click({ position: { x: 4, y: 4 }, force: true });
@@ -48,7 +54,9 @@ test.describe('UI — calendar shell', () => {
   });
 
   test('shows the Calley wordmark', async ({ authedPage }) => {
-    await expect(authedPage.getByText('Calley', { exact: true }).first()).toBeVisible();
+    const wordmark = topbar(authedPage).getByText('Calley', { exact: true });
+    if ((authedPage.viewportSize()?.width ?? 1280) < 640) await expect(wordmark).toBeHidden();
+    else await expect(wordmark).toBeVisible();
   });
 
   test('opens on the month view by default', async ({ authedPage }) => {
@@ -64,16 +72,19 @@ test.describe('UI — calendar shell', () => {
   });
 
   test('renders the sidebar', async ({ authedPage }) => {
+    await openSidebarOnMobile(authedPage);
     await expect(authedPage.locator('[aria-label="Sidebar"]')).toBeVisible();
   });
 
   test('lists the default calendar in the sidebar', async ({ authedPage }) => {
+    await openSidebarOnMobile(authedPage);
     await expect(authedPage.locator('[aria-label="Sidebar"]').getByText('Personal')).toBeVisible();
   });
 
   test('the sidebar can be collapsed and restored', async ({ authedPage }) => {
     // Collapsing narrows the rail and hides its contents rather than
     // unmounting the landmark, so assert on the calendar list inside it.
+    await openSidebarOnMobile(authedPage);
     const contents = authedPage.locator('[aria-label="Sidebar"]').getByText('Personal');
     await expect(contents).toBeVisible();
 
@@ -98,7 +109,8 @@ test.describe('UI — calendar shell', () => {
 
 test.describe('UI — view switching', () => {
   test('switches to the week view', async ({ authedPage }) => {
-    await authedPage.getByRole('tab', { name: 'Week' }).click();
+    if ((authedPage.viewportSize()?.width ?? 1280) < 1024) await authedPage.keyboard.press('w');
+    else await authedPage.getByRole('tab', { name: 'Week' }).click();
     await expect(authedPage.locator('[aria-label="Calendar week view"]')).toBeVisible();
   });
 
@@ -114,19 +126,17 @@ test.describe('UI — view switching', () => {
 
   test('switches back to the month view', async ({ authedPage }) => {
     await authedPage.getByRole('tab', { name: 'Day' }).click();
-    await authedPage.getByRole('tab', { name: 'Month' }).click();
+    if ((authedPage.viewportSize()?.width ?? 1280) < 1024) await authedPage.keyboard.press('m');
+    else await authedPage.getByRole('tab', { name: 'Month' }).click();
 
     await expect(authedPage.locator('[aria-label="Calendar month view"]')).toBeVisible();
   });
 
   test('marks the active view as selected', async ({ authedPage }) => {
-    await authedPage.getByRole('tab', { name: 'Week' }).click();
-
-    await expect(authedPage.getByRole('tab', { name: 'Week' })).toHaveAttribute(
-      'aria-selected',
-      'true',
-    );
-    await expect(authedPage.getByRole('tab', { name: 'Month' })).toHaveAttribute(
+    const day = authedPage.getByRole('tab', { name: 'Day' });
+    await day.click();
+    await expect(day).toHaveAttribute('aria-selected', 'true');
+    await expect(authedPage.getByRole('tab', { name: 'Agenda' })).toHaveAttribute(
       'aria-selected',
       'false',
     );
@@ -139,7 +149,8 @@ test.describe('UI — view switching', () => {
   });
 
   test('the week view header shows a date range', async ({ authedPage }) => {
-    await authedPage.getByRole('tab', { name: 'Week' }).click();
+    if ((authedPage.viewportSize()?.width ?? 1280) < 1024) await authedPage.keyboard.press('w');
+    else await authedPage.getByRole('tab', { name: 'Week' }).click();
 
     await expect(authedPage.locator('h2').first()).toContainText('–');
   });
@@ -223,7 +234,8 @@ test.describe('UI — date navigation', () => {
     await topbar(authedPage).getByRole('button', { name: 'Next' }).click();
     await topbar(authedPage).getByRole('button', { name: 'Next' }).click();
 
-    await topbar(authedPage).getByRole('button', { name: 'Today' }).click();
+    if ((authedPage.viewportSize()?.width ?? 1280) < 640) await authedPage.keyboard.press('Home');
+    else await topbar(authedPage).getByRole('button', { name: 'Today' }).click();
     await expect(header).toHaveText(monthYearLabel());
   });
 
@@ -260,7 +272,8 @@ test.describe('UI — date navigation', () => {
   });
 
   test('navigation keeps the selected view', async ({ authedPage }) => {
-    await authedPage.getByRole('tab', { name: 'Week' }).click();
+    if ((authedPage.viewportSize()?.width ?? 1280) < 1024) await authedPage.keyboard.press('w');
+    else await authedPage.getByRole('tab', { name: 'Week' }).click();
     await topbar(authedPage).getByRole('button', { name: 'Next' }).click();
 
     await expect(authedPage.locator('[aria-label="Calendar week view"]')).toBeVisible();
@@ -281,7 +294,8 @@ test.describe('UI — events on the calendar', () => {
   test('the same event appears in the week view', async ({ authedPage, api }) => {
     await seedEventToday(api, 'Weekly sync');
     await authedPage.reload();
-    await authedPage.getByRole('tab', { name: 'Week' }).click();
+    if ((authedPage.viewportSize()?.width ?? 1280) < 1024) await authedPage.keyboard.press('w');
+    else await authedPage.getByRole('tab', { name: 'Week' }).click();
 
     await expect(authedPage.getByRole('button', { name: /weekly sync/i }).first()).toBeVisible({
       timeout: 20_000,
@@ -308,6 +322,21 @@ test.describe('UI — events on the calendar', () => {
 
   test('an empty calendar shows no event pills', async ({ authedPage }) => {
     await expect(authedPage.locator('[data-event-id]')).toHaveCount(0);
+  });
+
+  test('receives a new event from another client without reloading', async ({
+    authedPage,
+    api,
+  }) => {
+    const connected = authedPage.waitForResponse(
+      (res) => res.url().endsWith('/stream') && res.status() === 200,
+    );
+    await authedPage.reload();
+    await connected;
+    await seedEventToday(api, 'Synced appointment');
+    await expect(
+      authedPage.getByRole('button', { name: /Synced appointment/i }).first(),
+    ).toBeVisible();
   });
 
   test('a recurring event is marked as recurring', async ({ authedPage, api, category }) => {
@@ -339,6 +368,7 @@ test.describe('UI — events on the calendar', () => {
     const pill = authedPage.getByRole('button', { name: /hidden event/i }).first();
     await expect(pill).toBeVisible({ timeout: 20_000 });
 
+    await openSidebarOnMobile(authedPage);
     await authedPage
       .locator('[aria-label="Sidebar"]')
       .getByRole('button', { name: new RegExp(`hide ${category.name}`, 'i') })

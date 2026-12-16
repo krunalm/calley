@@ -46,7 +46,7 @@ calley/                          # pnpm + Turborepo monorepo
 | Drag & drop        | @dnd-kit/core                        |
 | Rich text          | Tiptap v2 (bold, italic, links only) |
 | Animations         | Framer Motion                        |
-| Backend framework  | Hono 4.x                             |
+| Backend framework  | Hono 5.x                             |
 | ORM                | Drizzle ORM                          |
 | Database           | PostgreSQL 16                        |
 | Auth               | Lucia Auth v3 + Arctic.js (OAuth)    |

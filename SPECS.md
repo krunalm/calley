@@ -65,57 +65,57 @@
 
 ### Frontend
 
-| Layer | Technology | Version | Rationale |
-|---|---|---|---|
-| Framework | React | 18.x | Concurrent rendering, mature ecosystem |
-| Language | TypeScript | 5.x | Type safety, better DX |
-| Build Tool | Vite | 5.x | Fast HMR, ESM-native |
-| Styling | Tailwind CSS | v4 | Utility-first, design tokens |
-| Component Library | shadcn/ui | latest | Accessible, headless, composable (Radix-based) |
-| State Management | Zustand | 4.x | Lightweight, minimal boilerplate |
-| Server State | TanStack Query | v5 | Cache, sync, background refetch |
-| Routing | TanStack Router | latest | Type-safe routes, file-based |
-| Forms | React Hook Form + Zod | latest | Performant, schema-validated |
-| Date/Time | date-fns + date-fns-tz | latest | Tree-shakeable, timezone-aware |
-| Recurrence Engine | rrule.js | latest | RFC 5545 RRULE support |
-| Drag & Drop | @dnd-kit/core | latest | Accessible, customizable |
-| Rich Text | Tiptap | v2 | Headless, extensible (bold/italic/links only) |
-| Animations | Framer Motion | latest | Layout animations, page transitions |
-| Icons | Lucide React | latest | Consistent icon set |
-| Virtualization | @tanstack/react-virtual | latest | Virtual scrolling for agenda/task lists |
-| Testing | Vitest + React Testing Library | latest | Fast unit + integration tests |
-| E2E Testing | Playwright | latest | Cross-browser E2E |
+| Layer             | Technology                     | Version | Rationale                                      |
+| ----------------- | ------------------------------ | ------- | ---------------------------------------------- |
+| Framework         | React                          | 18.x    | Concurrent rendering, mature ecosystem         |
+| Language          | TypeScript                     | 5.x     | Type safety, better DX                         |
+| Build Tool        | Vite                           | 5.x     | Fast HMR, ESM-native                           |
+| Styling           | Tailwind CSS                   | v4      | Utility-first, design tokens                   |
+| Component Library | shadcn/ui                      | latest  | Accessible, headless, composable (Radix-based) |
+| State Management  | Zustand                        | 4.x     | Lightweight, minimal boilerplate               |
+| Server State      | TanStack Query                 | v5      | Cache, sync, background refetch                |
+| Routing           | TanStack Router                | latest  | Type-safe routes, file-based                   |
+| Forms             | React Hook Form + Zod          | latest  | Performant, schema-validated                   |
+| Date/Time         | date-fns + date-fns-tz         | latest  | Tree-shakeable, timezone-aware                 |
+| Recurrence Engine | rrule.js                       | latest  | RFC 5545 RRULE support                         |
+| Drag & Drop       | @dnd-kit/core                  | latest  | Accessible, customizable                       |
+| Rich Text         | Tiptap                         | v2      | Headless, extensible (bold/italic/links only)  |
+| Animations        | Framer Motion                  | latest  | Layout animations, page transitions            |
+| Icons             | Lucide React                   | latest  | Consistent icon set                            |
+| Virtualization    | @tanstack/react-virtual        | latest  | Virtual scrolling for agenda/task lists        |
+| Testing           | Vitest + React Testing Library | latest  | Fast unit + integration tests                  |
+| E2E Testing       | Playwright                     | latest  | Cross-browser E2E                              |
 
 ### Backend
 
-| Layer | Technology | Version | Rationale |
-|---|---|---|---|
-| Runtime | Node.js | 22 LTS | Latest LTS, performance improvements |
-| Framework | Hono | 4.x | Lightweight, edge-ready, middleware ecosystem |
-| ORM | Drizzle ORM | latest | Type-safe, SQL-first, lightweight |
-| Database | PostgreSQL | 16 | Mature, JSONB support, full-text search |
-| Auth | Lucia Auth | v3 | Session-based, adapter ecosystem |
-| OAuth | Arctic.js | latest | OAuth 2.0 providers (Google, GitHub) |
-| Real-time | Server-Sent Events (SSE) | native | Simpler than WebSocket for unidirectional updates |
-| Job Queue | BullMQ | latest | Delayed jobs, retries, dashboard |
-| Cache/Queue | Redis | 7.x | BullMQ backend, rate limiting, session cache |
-| Email | Resend | latest | Transactional email, templates |
-| Web Push | web-push | latest | VAPID-based push notifications |
-| Logging | Pino | latest | Structured JSON logging, high performance |
-| Validation | Zod | latest | Shared schemas between frontend/backend |
-| Password | argon2 | latest | Memory-hard hashing (superior to bcrypt) |
-| CUID | @paralleldrive/cuid2 | latest | Collision-resistant, sortable IDs |
+| Layer       | Technology               | Version | Rationale                                         |
+| ----------- | ------------------------ | ------- | ------------------------------------------------- |
+| Runtime     | Node.js                  | 22 LTS  | Latest LTS, performance improvements              |
+| Framework   | Hono                     | 5.x     | Lightweight, edge-ready, middleware ecosystem     |
+| ORM         | Drizzle ORM              | latest  | Type-safe, SQL-first, lightweight                 |
+| Database    | PostgreSQL               | 16      | Mature, JSONB support, full-text search           |
+| Auth        | Lucia Auth               | v3      | Session-based, adapter ecosystem                  |
+| OAuth       | Arctic.js                | latest  | OAuth 2.0 providers (Google, GitHub)              |
+| Real-time   | Server-Sent Events (SSE) | native  | Simpler than WebSocket for unidirectional updates |
+| Job Queue   | BullMQ                   | latest  | Delayed jobs, retries, dashboard                  |
+| Cache/Queue | Redis                    | 7.x     | BullMQ backend, rate limiting, session cache      |
+| Email       | Resend                   | latest  | Transactional email, templates                    |
+| Web Push    | web-push                 | latest  | VAPID-based push notifications                    |
+| Logging     | Pino                     | latest  | Structured JSON logging, high performance         |
+| Validation  | Zod                      | latest  | Shared schemas between frontend/backend           |
+| Password    | argon2                   | latest  | Memory-hard hashing (superior to bcrypt)          |
+| CUID        | @paralleldrive/cuid2     | latest  | Collision-resistant, sortable IDs                 |
 
 ### Monorepo & Tooling
 
-| Tool | Purpose |
-|---|---|
-| Turborepo | Monorepo build orchestration |
-| pnpm | Package management (strict, fast) |
-| ESLint + Prettier | Linting + formatting |
-| Husky + lint-staged | Pre-commit hooks |
-| GitHub Actions | CI/CD pipeline |
-| Docker + Docker Compose | Containerized deployment option |
+| Tool                    | Purpose                           |
+| ----------------------- | --------------------------------- |
+| Turborepo               | Monorepo build orchestration      |
+| pnpm                    | Package management (strict, fast) |
+| ESLint + Prettier       | Linting + formatting              |
+| Husky + lint-staged     | Pre-commit hooks                  |
+| GitHub Actions          | CI/CD pipeline                    |
+| Docker + Docker Compose | Containerized deployment option   |
 
 ---
 
@@ -345,18 +345,18 @@ calley/
 
 ### 4.1 OWASP Top 10 Mitigation
 
-| Threat | Mitigation |
-|---|---|
-| **A01 – Broken Access Control** | All API routes validate `userId` from session; no IDOR possible. Row-level ownership checks in every service method. |
-| **A02 – Cryptographic Failures** | Passwords hashed with Argon2id (memory: 64MB, iterations: 3, parallelism: 4). All secrets via environment variables; never logged. TLS enforced. |
-| **A03 – Injection** | Drizzle ORM parameterized queries (no raw SQL). All input validated through Zod schemas. HTML sanitized via DOMPurify on Tiptap output before storage. |
-| **A04 – Insecure Design** | Rate limiting on all endpoints. Account lockout after failed attempts. CSRF protection on state-changing operations. |
-| **A05 – Security Misconfiguration** | Security headers via middleware (Helmet-equivalent). CORS restricted to allowed origins. Debug mode disabled in production. |
-| **A06 – Vulnerable Components** | Dependabot enabled. `pnpm audit` in CI. Lock file committed. |
-| **A07 – Auth Failures** | Session-based auth (no JWT for session). Session rotation on login. Secure cookie flags. Brute-force protection. |
-| **A08 – Data Integrity** | All inputs validated with Zod. CSRF double-submit cookie. Content-Type enforcement. |
-| **A09 – Logging Failures** | Structured logging (Pino) for all auth events, errors, and security-relevant actions. No PII in logs. |
-| **A10 – SSRF** | No user-supplied URLs are fetched server-side. Location field is plain text only. |
+| Threat                              | Mitigation                                                                                                                                             |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **A01 – Broken Access Control**     | All API routes validate `userId` from session; no IDOR possible. Row-level ownership checks in every service method.                                   |
+| **A02 – Cryptographic Failures**    | Passwords hashed with Argon2id (memory: 64MB, iterations: 3, parallelism: 4). All secrets via environment variables; never logged. TLS enforced.       |
+| **A03 – Injection**                 | Drizzle ORM parameterized queries (no raw SQL). All input validated through Zod schemas. HTML sanitized via DOMPurify on Tiptap output before storage. |
+| **A04 – Insecure Design**           | Rate limiting on all endpoints. Account lockout after failed attempts. CSRF protection on state-changing operations.                                   |
+| **A05 – Security Misconfiguration** | Security headers via middleware (Helmet-equivalent). CORS restricted to allowed origins. Debug mode disabled in production.                            |
+| **A06 – Vulnerable Components**     | Dependabot enabled. `pnpm audit` in CI. Lock file committed.                                                                                           |
+| **A07 – Auth Failures**             | Session-based auth (no JWT for session). Session rotation on login. Secure cookie flags. Brute-force protection.                                       |
+| **A08 – Data Integrity**            | All inputs validated with Zod. CSRF double-submit cookie. Content-Type enforcement.                                                                    |
+| **A09 – Logging Failures**          | Structured logging (Pino) for all auth events, errors, and security-relevant actions. No PII in logs.                                                  |
+| **A10 – SSRF**                      | No user-supplied URLs are fetched server-side. Location field is plain text only.                                                                      |
 
 ### 4.2 Security Headers
 
@@ -376,15 +376,15 @@ Strict-Transport-Security: max-age=63072000; includeSubDomains; preload
 
 Implemented via Redis sliding window (`rate-limit.middleware.ts`):
 
-| Endpoint Group | Limit | Window | Key |
-|---|---|---|---|
-| `POST /auth/login` | 5 attempts | 15 minutes | IP address |
-| `POST /auth/signup` | 3 requests | 1 hour | IP address |
-| `POST /auth/forgot-password` | 3 requests | 1 hour | IP address |
-| `POST /auth/reset-password` | 5 requests | 1 hour | IP + token |
-| General authenticated API | 100 requests | 1 minute | User ID |
-| SSE `/stream` | 5 connections | per user | User ID |
-| Search `/search` | 30 requests | 1 minute | User ID |
+| Endpoint Group               | Limit         | Window     | Key        |
+| ---------------------------- | ------------- | ---------- | ---------- |
+| `POST /auth/login`           | 5 attempts    | 15 minutes | IP address |
+| `POST /auth/signup`          | 3 requests    | 1 hour     | IP address |
+| `POST /auth/forgot-password` | 3 requests    | 1 hour     | IP address |
+| `POST /auth/reset-password`  | 5 requests    | 1 hour     | IP + token |
+| General authenticated API    | 100 requests  | 1 minute   | User ID    |
+| SSE `/stream`                | 5 connections | per user   | User ID    |
+| Search `/search`             | 30 requests   | 1 minute   | User ID    |
 
 When rate limited, respond with `429 Too Many Requests` and `Retry-After` header.
 
@@ -445,15 +445,16 @@ When rate limited, respond with `429 Too Many Requests` and `Retry-After` header
 
 ### 5.1 Calendar Views
 
-| View | Description |
-|---|---|
-| **Month** | Grid showing all days of the month; event pills per day. Max 3 visible per cell with "+N more" overflow. |
-| **Week** | 7-day time-column grid; 30-minute slots. Draggable, resizable time blocks. |
-| **Day** | Single-day time grid; 30-minute slots. Same interaction as week view. |
-| **Agenda** | Chronological virtual-scrolled list of upcoming events & tasks. Grouped by date. |
-| **Mini Calendar** | Sidebar month picker for navigation; dots indicate days with events. |
+| View              | Description                                                                                              |
+| ----------------- | -------------------------------------------------------------------------------------------------------- |
+| **Month**         | Grid showing all days of the month; event pills per day. Max 3 visible per cell with "+N more" overflow. |
+| **Week**          | 7-day time-column grid; 30-minute slots. Draggable, resizable time blocks.                               |
+| **Day**           | Single-day time grid; 30-minute slots. Same interaction as week view.                                    |
+| **Agenda**        | Chronological virtual-scrolled list of upcoming events & tasks. Grouped by date.                         |
+| **Mini Calendar** | Sidebar month picker for navigation; dots indicate days with events.                                     |
 
 **Behaviors:**
+
 - Navigate forward/backward with keyboard arrows or header chevron buttons.
 - "Today" button always jumps to the current date.
 - Events and tasks are color-coded by calendar category.
@@ -466,6 +467,7 @@ When rate limited, respond with `429 Too Many Requests` and `Retry-After` header
 An **Event** is a time-bounded occurrence with a defined start and end.
 
 **Create / Edit Fields:**
+
 - **Title** — required, max 200 characters.
 - **Start date + time** — required.
 - **End date + time** — required, must be after start. Max duration: 7 days.
@@ -479,6 +481,7 @@ An **Event** is a time-bounded occurrence with a defined start and end.
 - **Visibility** — `public` or `private` (default: `private`). Relevant for future shared calendars.
 
 **Actions:**
+
 - Drag to reschedule (week/day view). Optimistic UI with rollback.
 - Drag edge to resize duration (week/day view). Snap to 15-minute increments.
 - Duplicate event (creates a new standalone event with same fields).
@@ -490,6 +493,7 @@ An **Event** is a time-bounded occurrence with a defined start and end.
 A **Task** is a to-do item optionally anchored to a date with no fixed end time.
 
 **Create / Edit Fields:**
+
 - **Title** — required, max 200 characters.
 - **Due date** — optional.
 - **Due time** — optional (if set, shows in day/week time grid as a marker).
@@ -501,6 +505,7 @@ A **Task** is a to-do item optionally anchored to a date with no fixed end time.
 - **Recurrence** — see §5.4.
 
 **Actions:**
+
 - Check off (mark complete) directly from any calendar view or task panel. Sets `status: done` and `completedAt`.
 - Uncheck to reopen (sets `status: todo`, clears `completedAt`).
 - Drag to a different due date (month/week view).
@@ -508,6 +513,7 @@ A **Task** is a to-do item optionally anchored to a date with no fixed end time.
 - Bulk complete / bulk delete (with confirmation dialog).
 
 **Task Panel:**
+
 - Slide-in right sidebar (300px) listing all tasks grouped by: **Today** / **Overdue** / **Upcoming** / **No Date**.
 - Tasks can be reordered via drag-and-drop within groups (persisted `sortOrder`).
 - Toggle panel with toolbar button or keyboard shortcut `T`.
@@ -517,6 +523,7 @@ A **Task** is a to-do item optionally anchored to a date with no fixed end time.
 Both Events and Tasks support recurrence using **RFC 5545 RRULE**.
 
 **Preset Options (UI dropdown):**
+
 - Does not repeat
 - Every day
 - Every weekday (Mon–Fri)
@@ -528,6 +535,7 @@ Both Events and Tasks support recurrence using **RFC 5545 RRULE**.
 - Custom → opens Advanced Recurrence Builder
 
 **Advanced Recurrence Builder:**
+
 - Frequency: Daily / Weekly / Monthly / Yearly
 - Interval: every N [days/weeks/months/years] (max: 99)
 - Day selector (for weekly frequency)
@@ -538,15 +546,18 @@ Both Events and Tasks support recurrence using **RFC 5545 RRULE**.
   - On date (must be after start date)
 
 **Recurrence Edit Scope (when editing a recurring item):**
+
 - **This event only** — creates a standalone exception; adds original date to parent's `exDates`.
 - **This and all following events** — splits the series. Original series gets `UNTIL` set. New series created for the rest.
 - **All events in the series** — updates the parent record directly.
 
 **Display:**
+
 - Recurring items show a loop icon (↻) indicator on pills/blocks.
 - Exceptions (moved/deleted instances) are tracked independently via `exDates` array and exception records.
 
 **Storage model:**
+
 - The parent record stores the RRULE string and base event data.
 - Instances are expanded on-the-fly server-side per query date range using `rrule.js`.
 - Exceptions (single-instance edits) are stored as separate records with `recurringEventId` pointing to the parent and `originalDate` recording which occurrence they replace.
@@ -579,16 +590,16 @@ Both Events and Tasks support recurrence using **RFC 5545 RRULE**.
 
 ### 5.8 Keyboard Shortcuts
 
-| Shortcut | Action |
-|---|---|
-| `Cmd/Ctrl + K` | Open search |
-| `C` | Quick create event (on current selected date) |
-| `T` | Toggle task panel |
-| `M` / `W` / `D` / `A` | Switch to Month / Week / Day / Agenda view |
-| `←` / `→` | Navigate previous / next (period depends on view) |
-| `.` or `Home` | Go to today |
-| `Escape` | Close modal/drawer/popover |
-| `Delete/Backspace` | Delete selected item (with confirmation) |
+| Shortcut              | Action                                            |
+| --------------------- | ------------------------------------------------- |
+| `Cmd/Ctrl + K`        | Open search                                       |
+| `C`                   | Quick create event (on current selected date)     |
+| `T`                   | Toggle task panel                                 |
+| `M` / `W` / `D` / `A` | Switch to Month / Week / Day / Agenda view        |
+| `←` / `→`             | Navigate previous / next (period depends on view) |
+| `.` or `Home`         | Go to today                                       |
+| `Escape`              | Close modal/drawer/popover                        |
+| `Delete/Backspace`    | Delete selected item (with confirmation)          |
 
 Keyboard shortcuts are disabled when a text input/textarea is focused. All shortcuts displayed in a help modal accessible via `?` key.
 
@@ -600,18 +611,18 @@ Keyboard shortcuts are disabled when a text input/textarea is focused. All short
 
 ```typescript
 type User = {
-  id:            string;         // CUID2
-  email:         string;         // unique, lowercase, max 254 chars
-  passwordHash:  string | null;  // null for OAuth-only users
-  name:          string;         // max 100 chars
-  avatarUrl:     string | null;
-  timezone:      string;         // IANA timezone, e.g. "America/New_York"
-  weekStart:     0 | 1;          // 0 = Sunday, 1 = Monday
-  timeFormat:    '12h' | '24h';
-  lockedUntil:   Date | null;    // account lockout timestamp
-  failedLogins:  number;         // reset on successful login
-  createdAt:     Date;
-  updatedAt:     Date;
+  id: string; // CUID2
+  email: string; // unique, lowercase, max 254 chars
+  passwordHash: string | null; // null for OAuth-only users
+  name: string; // max 100 chars
+  avatarUrl: string | null;
+  timezone: string; // IANA timezone, e.g. "America/New_York"
+  weekStart: 0 | 1; // 0 = Sunday, 1 = Monday
+  timeFormat: '12h' | '24h';
+  lockedUntil: Date | null; // account lockout timestamp
+  failedLogins: number; // reset on successful login
+  createdAt: Date;
+  updatedAt: Date;
 };
 ```
 
@@ -619,11 +630,11 @@ type User = {
 
 ```typescript
 type OAuthAccount = {
-  id:            string;         // CUID2
-  userId:        string;         // FK → User
-  provider:      'google' | 'github';
-  providerAccountId: string;     // external ID from provider
-  createdAt:     Date;
+  id: string; // CUID2
+  userId: string; // FK → User
+  provider: 'google' | 'github';
+  providerAccountId: string; // external ID from provider
+  createdAt: Date;
 };
 ```
 
@@ -631,13 +642,13 @@ type OAuthAccount = {
 
 ```typescript
 type Session = {
-  id:            string;         // 256-bit random token (hashed in DB)
-  userId:        string;         // FK → User
-  userAgent:     string | null;  // for "manage sessions" UI
-  ipAddress:     string | null;  // hashed for privacy
-  expiresAt:     Date;           // absolute expiry
-  lastActiveAt:  Date;           // for idle timeout
-  createdAt:     Date;
+  id: string; // 256-bit random token (hashed in DB)
+  userId: string; // FK → User
+  userAgent: string | null; // for "manage sessions" UI
+  ipAddress: string | null; // hashed for privacy
+  expiresAt: Date; // absolute expiry
+  lastActiveAt: Date; // for idle timeout
+  createdAt: Date;
 };
 ```
 
@@ -645,15 +656,15 @@ type Session = {
 
 ```typescript
 type CalendarCategory = {
-  id:         string;           // CUID2
-  userId:     string;           // FK → User
-  name:       string;           // max 50 chars
-  color:      string;           // hex color, validated
-  isDefault:  boolean;          // exactly one per user
-  visible:    boolean;          // client-side visibility toggle
-  sortOrder:  number;
-  createdAt:  Date;
-  updatedAt:  Date;
+  id: string; // CUID2
+  userId: string; // FK → User
+  name: string; // max 50 chars
+  color: string; // hex color, validated
+  isDefault: boolean; // exactly one per user
+  visible: boolean; // client-side visibility toggle
+  sortOrder: number;
+  createdAt: Date;
+  updatedAt: Date;
 };
 ```
 
@@ -661,29 +672,29 @@ type CalendarCategory = {
 
 ```typescript
 type Event = {
-  id:              string;
-  userId:          string;
-  categoryId:      string;
-  title:           string;         // max 200 chars
-  description:     string | null;  // sanitized HTML, max 5000 chars
-  location:        string | null;  // max 500 chars
-  startAt:         Date;           // stored as UTC
-  endAt:           Date;           // stored as UTC
-  isAllDay:        boolean;
-  color:           string | null;  // hex override
-  visibility:      'public' | 'private';
+  id: string;
+  userId: string;
+  categoryId: string;
+  title: string; // max 200 chars
+  description: string | null; // sanitized HTML, max 5000 chars
+  location: string | null; // max 500 chars
+  startAt: Date; // stored as UTC
+  endAt: Date; // stored as UTC
+  isAllDay: boolean;
+  color: string | null; // hex override
+  visibility: 'public' | 'private';
 
   // Recurrence (parent event)
-  rrule:           string | null;  // RFC 5545 RRULE string
-  exDates:         Date[];         // excluded occurrence dates
+  rrule: string | null; // RFC 5545 RRULE string
+  exDates: Date[]; // excluded occurrence dates
 
   // Recurrence (exception instance)
   recurringEventId: string | null; // FK → Event (parent series)
-  originalDate:     Date | null;   // the occurrence date this exception replaces
+  originalDate: Date | null; // the occurrence date this exception replaces
 
-  createdAt:       Date;
-  updatedAt:       Date;
-  deletedAt:       Date | null;    // soft delete
+  createdAt: Date;
+  updatedAt: Date;
+  deletedAt: Date | null; // soft delete
 };
 ```
 
@@ -691,26 +702,26 @@ type Event = {
 
 ```typescript
 type Task = {
-  id:              string;
-  userId:          string;
-  categoryId:      string;
-  title:           string;         // max 200 chars
-  description:     string | null;  // plain text, max 2000 chars
-  dueAt:           Date | null;    // full datetime in UTC, null = no due date
-  priority:        'none' | 'low' | 'medium' | 'high';
-  status:          'todo' | 'in_progress' | 'done';
-  completedAt:     Date | null;
+  id: string;
+  userId: string;
+  categoryId: string;
+  title: string; // max 200 chars
+  description: string | null; // plain text, max 2000 chars
+  dueAt: Date | null; // full datetime in UTC, null = no due date
+  priority: 'none' | 'low' | 'medium' | 'high';
+  status: 'todo' | 'in_progress' | 'done';
+  completedAt: Date | null;
 
   // Recurrence
-  rrule:           string | null;
-  exDates:         Date[];
+  rrule: string | null;
+  exDates: Date[];
   recurringTaskId: string | null;
-  originalDate:    Date | null;
+  originalDate: Date | null;
 
-  sortOrder:       number;         // for manual reordering in task panel
-  createdAt:       Date;
-  updatedAt:       Date;
-  deletedAt:       Date | null;    // soft delete
+  sortOrder: number; // for manual reordering in task panel
+  createdAt: Date;
+  updatedAt: Date;
+  deletedAt: Date | null; // soft delete
 };
 ```
 
@@ -718,15 +729,15 @@ type Task = {
 
 ```typescript
 type Reminder = {
-  id:            string;
-  userId:        string;
-  itemType:      'event' | 'task';
-  itemId:        string;
-  minutesBefore: number;           // 0 = at time, 5, 15, 30, 60, 1440, or custom
-  method:        'push' | 'email' | 'both';
-  triggerAt:     Date;             // computed: item start/due - minutesBefore
-  sentAt:        Date | null;      // null until delivered
-  createdAt:     Date;
+  id: string;
+  userId: string;
+  itemType: 'event' | 'task';
+  itemId: string;
+  minutesBefore: number; // 0 = at time, 5, 15, 30, 60, 1440, or custom
+  method: 'push' | 'email' | 'both';
+  triggerAt: Date; // computed: item start/due - minutesBefore
+  sentAt: Date | null; // null until delivered
+  createdAt: Date;
 };
 ```
 
@@ -734,13 +745,13 @@ type Reminder = {
 
 ```typescript
 type UserPushSubscription = {
-  id:            string;
-  userId:        string;
-  endpoint:      string;          // Push API endpoint URL
-  p256dh:        string;          // Public key
-  auth:          string;          // Auth secret
-  userAgent:     string | null;   // device identification
-  createdAt:     Date;
+  id: string;
+  userId: string;
+  endpoint: string; // Push API endpoint URL
+  p256dh: string; // Public key
+  auth: string; // Auth secret
+  userAgent: string | null; // device identification
+  createdAt: Date;
 };
 ```
 
@@ -748,12 +759,12 @@ type UserPushSubscription = {
 
 ```typescript
 type PasswordResetToken = {
-  id:           string;
-  userId:       string;
-  tokenHash:    string;          // SHA-256 hash of the actual token
-  expiresAt:    Date;            // 1 hour from creation
-  usedAt:       Date | null;
-  createdAt:    Date;
+  id: string;
+  userId: string;
+  tokenHash: string; // SHA-256 hash of the actual token
+  expiresAt: Date; // 1 hour from creation
+  usedAt: Date | null;
+  createdAt: Date;
 };
 ```
 
@@ -761,15 +772,15 @@ type PasswordResetToken = {
 
 ```typescript
 type AuditLog = {
-  id:           string;
-  userId:       string | null;   // null for unauthenticated events (failed logins)
-  action:       string;          // e.g., 'user.login', 'user.login.failed', 'event.created'
-  entityType:   string | null;   // 'event', 'task', 'category', etc.
-  entityId:     string | null;
-  metadata:     Record<string, unknown> | null;  // additional context (no PII)
-  ipAddress:    string | null;   // hashed
-  userAgent:    string | null;
-  createdAt:    Date;
+  id: string;
+  userId: string | null; // null for unauthenticated events (failed logins)
+  action: string; // e.g., 'user.login', 'user.login.failed', 'event.created'
+  entityType: string | null; // 'event', 'task', 'category', etc.
+  entityId: string | null;
+  metadata: Record<string, unknown> | null; // additional context (no PII)
+  ipAddress: string | null; // hashed
+  userAgent: string | null;
+  createdAt: Date;
 };
 ```
 
@@ -821,21 +832,21 @@ CREATE INDEX idx_reset_tokens_expires ON password_reset_tokens (expires_at);
 
 ### 7.2 Foreign Keys & Cascade Rules
 
-| FK Relationship | On Delete |
-|---|---|
-| `events.user_id → users.id` | CASCADE (user deletion removes all events) |
+| FK Relationship                               | On Delete                                   |
+| --------------------------------------------- | ------------------------------------------- |
+| `events.user_id → users.id`                   | CASCADE (user deletion removes all events)  |
 | `events.category_id → calendar_categories.id` | SET DEFAULT (re-assign to default category) |
-| `events.recurring_event_id → events.id` | CASCADE (delete parent → delete exceptions) |
-| `tasks.user_id → users.id` | CASCADE |
-| `tasks.category_id → calendar_categories.id` | SET DEFAULT |
-| `tasks.recurring_task_id → tasks.id` | CASCADE |
-| `reminders.user_id → users.id` | CASCADE |
-| `calendar_categories.user_id → users.id` | CASCADE |
-| `sessions.user_id → users.id` | CASCADE |
-| `oauth_accounts.user_id → users.id` | CASCADE |
-| `user_push_subscriptions.user_id → users.id` | CASCADE |
-| `password_reset_tokens.user_id → users.id` | CASCADE |
-| `audit_logs.user_id → users.id` | SET NULL |
+| `events.recurring_event_id → events.id`       | CASCADE (delete parent → delete exceptions) |
+| `tasks.user_id → users.id`                    | CASCADE                                     |
+| `tasks.category_id → calendar_categories.id`  | SET DEFAULT                                 |
+| `tasks.recurring_task_id → tasks.id`          | CASCADE                                     |
+| `reminders.user_id → users.id`                | CASCADE                                     |
+| `calendar_categories.user_id → users.id`      | CASCADE                                     |
+| `sessions.user_id → users.id`                 | CASCADE                                     |
+| `oauth_accounts.user_id → users.id`           | CASCADE                                     |
+| `user_push_subscriptions.user_id → users.id`  | CASCADE                                     |
+| `password_reset_tokens.user_id → users.id`    | CASCADE                                     |
+| `audit_logs.user_id → users.id`               | SET NULL                                    |
 
 ### 7.3 Soft Deletes
 
@@ -843,13 +854,13 @@ Events and Tasks use `deletedAt` column for soft deletes. All queries filter `WH
 
 ### 7.4 Data Retention
 
-| Data | Retention |
-|---|---|
-| Soft-deleted events/tasks | 30 days, then hard deleted |
-| Expired sessions | Cleaned up daily via cron job |
-| Used/expired password reset tokens | Cleaned up daily |
-| Audit logs | 90 days, then deleted |
-| Sent reminders | 30 days after `sentAt`, then deleted |
+| Data                               | Retention                            |
+| ---------------------------------- | ------------------------------------ |
+| Soft-deleted events/tasks          | 30 days, then hard deleted           |
+| Expired sessions                   | Cleaned up daily via cron job        |
+| Used/expired password reset tokens | Cleaned up daily                     |
+| Audit logs                         | 90 days, then deleted                |
+| Sent reminders                     | 30 days after `sentAt`, then deleted |
 
 ---
 
@@ -859,39 +870,39 @@ Events and Tasks use `deletedAt` column for soft deletes. All queries filter `WH
 
 ```css
 /* Light Theme (default) */
---color-bg:          #f8f7f4;
---color-surface:     #ffffff;
---color-border:      #e4e2dd;
---color-text:        #1a1916;
---color-text-muted:  #7a7570;
---color-accent:      #c8522a;        /* CTA buttons, today highlight */
---color-accent-hover:#b5461f;
---color-success:     #3a6b5c;        /* task done, positive actions */
---color-danger:      #c0392b;        /* destructive actions */
---color-warning:     #d4a017;        /* overdue indicators */
+--color-bg: #f8f7f4;
+--color-surface: #ffffff;
+--color-border: #e4e2dd;
+--color-text: #1a1916;
+--color-text-muted: #7a7570;
+--color-accent: #c8522a; /* CTA buttons, today highlight */
+--color-accent-hover: #b5461f;
+--color-success: #3a6b5c; /* task done, positive actions */
+--color-danger: #c0392b; /* destructive actions */
+--color-warning: #d4a017; /* overdue indicators */
 
 /* Typography */
---font-display:      'DM Serif Display', serif;
---font-body:         'Outfit', sans-serif;
---font-mono:         'DM Mono', monospace;
+--font-display: 'DM Serif Display', serif;
+--font-body: 'Outfit', sans-serif;
+--font-mono: 'DM Mono', monospace;
 
 /* Spacing & Radius */
---radius-sm:         4px;
---radius-md:         8px;
---radius-lg:         16px;
+--radius-sm: 4px;
+--radius-md: 8px;
+--radius-lg: 16px;
 
 /* Shadows */
---shadow-sm:         0 1px 3px rgba(0,0,0,0.06);
---shadow-md:         0 4px 16px rgba(0,0,0,0.10);
---shadow-lg:         0 16px 48px rgba(0,0,0,0.14);
+--shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.06);
+--shadow-md: 0 4px 16px rgba(0, 0, 0, 0.1);
+--shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.14);
 
 /* Z-Index Scale */
---z-dropdown:        100;
---z-sticky:          200;
---z-modal-backdrop:  300;
---z-modal:           400;
---z-popover:         500;
---z-toast:           600;
+--z-dropdown: 100;
+--z-sticky: 200;
+--z-modal-backdrop: 300;
+--z-modal: 400;
+--z-popover: 500;
+--z-toast: 600;
 ```
 
 ### 8.2 Layout
@@ -923,25 +934,25 @@ Events and Tasks use `deletedAt` column for soft deletes. All queries filter `WH
 
 ### 8.3 Interactions & Motion
 
-| Interaction | Animation | Duration |
-|---|---|---|
-| View switch (Month↔Week) | `AnimatePresence` crossfade + directional slide | 200ms |
-| New event modal open | Scale up from click origin | 150ms ease-out |
-| Event drag | `@dnd-kit` ghost overlay + opacity 0.5 on source | real-time |
-| Task check-off | Strikethrough + fade + slide-up removal | 300ms |
-| Sidebar collapse | Width transition 240px → 60px | 200ms ease |
-| Page load | Staggered column/row reveal | 50ms delay per item |
-| Toast notification | Slide in from top-right + auto-dismiss | 4000ms display |
+| Interaction              | Animation                                        | Duration            |
+| ------------------------ | ------------------------------------------------ | ------------------- |
+| View switch (Month↔Week) | `AnimatePresence` crossfade + directional slide  | 200ms               |
+| New event modal open     | Scale up from click origin                       | 150ms ease-out      |
+| Event drag               | `@dnd-kit` ghost overlay + opacity 0.5 on source | real-time           |
+| Task check-off           | Strikethrough + fade + slide-up removal          | 300ms               |
+| Sidebar collapse         | Width transition 240px → 60px                    | 200ms ease          |
+| Page load                | Staggered column/row reveal                      | 50ms delay per item |
+| Toast notification       | Slide in from top-right + auto-dismiss           | 4000ms display      |
 
 All animations respect `prefers-reduced-motion: reduce` — replaced with instant transitions.
 
 ### 8.4 Responsive Breakpoints
 
-| Breakpoint | Behavior |
-|---|---|
-| `< 640px` (mobile) | Sidebar hidden; bottom navigation; only Agenda + Day views; Task panel full-screen overlay |
-| `640px – 1024px` (tablet) | Sidebar as icon rail; Week + Day + Agenda views; Task panel overlay |
-| `> 1024px` (desktop) | Full layout; all views; Task panel as inline slide-in |
+| Breakpoint                | Behavior                                                                                   |
+| ------------------------- | ------------------------------------------------------------------------------------------ |
+| `< 640px` (mobile)        | Sidebar hidden; bottom navigation; only Agenda + Day views; Task panel full-screen overlay |
+| `640px – 1024px` (tablet) | Sidebar as icon rail; Week + Day + Agenda views; Task panel overlay                        |
+| `> 1024px` (desktop)      | Full layout; all views; Task panel as inline slide-in                                      |
 
 ### 8.5 Loading States
 
@@ -1045,18 +1056,18 @@ All animations respect `prefers-reduced-motion: reduce` — replaced with instan
 
 ```typescript
 interface CalendarStore {
-  currentDate:     Date;
-  view:            'month' | 'week' | 'day' | 'agenda';
-  selectedItemId:  string | null;
+  currentDate: Date;
+  view: 'month' | 'week' | 'day' | 'agenda';
+  selectedItemId: string | null;
   isTaskPanelOpen: boolean;
-  isSidebarOpen:   boolean;
+  isSidebarOpen: boolean;
 
-  setView:          (view: CalendarStore['view']) => void;
-  navigate:         (direction: 'prev' | 'next' | 'today') => void;
-  setDate:          (date: Date) => void;
-  selectItem:       (id: string | null) => void;
-  toggleTaskPanel:  () => void;
-  toggleSidebar:    () => void;
+  setView: (view: CalendarStore['view']) => void;
+  navigate: (direction: 'prev' | 'next' | 'today') => void;
+  setDate: (date: Date) => void;
+  selectItem: (id: string | null) => void;
+  toggleTaskPanel: () => void;
+  toggleSidebar: () => void;
 }
 ```
 
@@ -1064,16 +1075,16 @@ interface CalendarStore {
 
 ```typescript
 interface UIStore {
-  eventDrawer:  { open: boolean; eventId: string | null; defaultDate?: Date; defaultTime?: Date };
-  taskDrawer:   { open: boolean; taskId: string | null;  defaultDate?: Date };
-  searchOpen:   boolean;
+  eventDrawer: { open: boolean; eventId: string | null; defaultDate?: Date; defaultTime?: Date };
+  taskDrawer: { open: boolean; taskId: string | null; defaultDate?: Date };
+  searchOpen: boolean;
 
-  openEventDrawer:  (opts?: Partial<UIStore['eventDrawer']>) => void;
+  openEventDrawer: (opts?: Partial<UIStore['eventDrawer']>) => void;
   closeEventDrawer: () => void;
-  openTaskDrawer:   (opts?: Partial<UIStore['taskDrawer']>) => void;
-  closeTaskDrawer:  () => void;
-  toggleSearch:     () => void;
-  closeAll:         () => void;
+  openTaskDrawer: (opts?: Partial<UIStore['taskDrawer']>) => void;
+  closeTaskDrawer: () => void;
+  toggleSearch: () => void;
+  closeAll: () => void;
 }
 ```
 
@@ -1082,28 +1093,29 @@ interface UIStore {
 ```typescript
 export const queryKeys = {
   events: {
-    all:          ['events'] as const,
-    range:        (start: string, end: string) => ['events', 'range', start, end] as const,
-    detail:       (id: string) => ['events', 'detail', id] as const,
-    occurrences:  (id: string, start: string, end: string) => ['events', 'occurrences', id, start, end] as const,
+    all: ['events'] as const,
+    range: (start: string, end: string) => ['events', 'range', start, end] as const,
+    detail: (id: string) => ['events', 'detail', id] as const,
+    occurrences: (id: string, start: string, end: string) =>
+      ['events', 'occurrences', id, start, end] as const,
   },
   tasks: {
-    all:          ['tasks'] as const,
-    list:         (filters: TaskFilter) => ['tasks', 'list', filters] as const,
-    detail:       (id: string) => ['tasks', 'detail', id] as const,
+    all: ['tasks'] as const,
+    list: (filters: TaskFilter) => ['tasks', 'list', filters] as const,
+    detail: (id: string) => ['tasks', 'detail', id] as const,
   },
   categories: {
-    all:          ['categories'] as const,
+    all: ['categories'] as const,
   },
   reminders: {
-    byItem:       (itemType: string, itemId: string) => ['reminders', itemType, itemId] as const,
+    byItem: (itemType: string, itemId: string) => ['reminders', itemType, itemId] as const,
   },
   search: {
-    results:      (query: string) => ['search', query] as const,
+    results: (query: string) => ['search', query] as const,
   },
   user: {
-    me:           ['user', 'me'] as const,
-    sessions:     ['user', 'sessions'] as const,
+    me: ['user', 'me'] as const,
+    sessions: ['user', 'sessions'] as const,
   },
 } as const;
 ```
@@ -1152,6 +1164,7 @@ routes/
 ```
 
 **Route Guards:**
+
 - `_app/__layout.tsx` checks for valid session via `useQuery(['user', 'me'])`. Redirects to `/login` on 401.
 - `_auth/__layout.tsx` checks if already authenticated. Redirects to `/calendar` if logged in.
 
@@ -1175,6 +1188,7 @@ routes/
 ```
 
 **HTTP Status Codes Used:**
+
 - `200` — Success (GET, PATCH)
 - `201` — Created (POST)
 - `204` — No Content (DELETE)
@@ -1306,6 +1320,7 @@ GET    /stream
 ```
 
 **Events emitted:**
+
 - `event:created` — `{ id, title, startAt, endAt, categoryId }`
 - `event:updated` — `{ id, ...changedFields }`
 - `event:deleted` — `{ id }`
@@ -1346,6 +1361,7 @@ GET    /health/ready
 Session-based authentication via **Lucia Auth v3** with PostgreSQL session storage.
 
 **Why sessions over JWT:**
+
 - Immediate revocation (no waiting for token expiry).
 - Server-side session state enables concurrent session management.
 - Simpler security model (no refresh token rotation complexity).
@@ -1368,6 +1384,7 @@ Session-based authentication via **Lucia Auth v3** with PostgreSQL session stora
 ### 13.3 Auth Flows
 
 **Email + Password Signup:**
+
 1. Validate email uniqueness + password strength (Zod + zxcvbn).
 2. Hash password with Argon2id.
 3. Create User record + default "Personal" category.
@@ -1376,6 +1393,7 @@ Session-based authentication via **Lucia Auth v3** with PostgreSQL session stora
 6. Redirect to `/calendar`.
 
 **Email + Password Login:**
+
 1. Check if account is locked (`lockedUntil > now`). If so, return 423 Locked.
 2. Lookup user by email. If not found, return generic 401 (prevent enumeration).
 3. Verify password hash. If mismatch:
@@ -1387,6 +1405,7 @@ Session-based authentication via **Lucia Auth v3** with PostgreSQL session stora
 6. Log `user.login` audit event.
 
 **OAuth (Google / GitHub):**
+
 1. Frontend redirects to `/auth/oauth/{provider}`.
 2. Backend generates state token (stored in short-lived cookie), redirects to provider.
 3. Provider callback hits `/auth/oauth/{provider}/callback`.
@@ -1398,6 +1417,7 @@ Session-based authentication via **Lucia Auth v3** with PostgreSQL session stora
 6. Redirect to `/calendar`.
 
 **Password Reset:**
+
 1. User submits email to `/auth/forgot-password`.
 2. Backend always responds 200 (prevent enumeration).
 3. If email exists: generate 256-bit token, store SHA-256 hash in `password_reset_tokens`, send email via Resend with reset link.
@@ -1410,6 +1430,7 @@ Session-based authentication via **Lucia Auth v3** with PostgreSQL session stora
 ### 13.4 Authorization
 
 All API endpoints enforce ownership checks:
+
 - Every authenticated route extracts `userId` from the session.
 - Every database query includes `WHERE user_id = :userId` (service layer, not middleware).
 - No endpoint accepts a `userId` parameter from the client.
@@ -1476,7 +1497,7 @@ class AppError extends Error {
     public statusCode: number,
     public code: string,
     message: string,
-    public details?: unknown
+    public details?: unknown,
   ) {
     super(message);
   }
@@ -1489,6 +1510,7 @@ throw new AppError(409, 'CONFLICT', 'Email already registered');
 ```
 
 Error handler catches all errors, maps to response format, and logs:
+
 - 4xx errors: logged at `warn` level.
 - 5xx errors: logged at `error` level with stack trace.
 - Unhandled exceptions: logged at `fatal` level, return generic 500.
@@ -1496,6 +1518,7 @@ Error handler catches all errors, maps to response format, and logs:
 ### 15.2 Structured Logging (Pino)
 
 Every log entry includes:
+
 ```json
 {
   "level": "info",
@@ -1511,6 +1534,7 @@ Every log entry includes:
 ```
 
 **What is logged:**
+
 - All HTTP requests (method, path, status, duration).
 - Auth events (login, logout, signup, failed login, lockout, password reset).
 - Errors (with stack trace for 5xx, without for 4xx).
@@ -1518,6 +1542,7 @@ Every log entry includes:
 - SSE connection open/close.
 
 **What is never logged:**
+
 - Passwords, tokens, session IDs.
 - Full request/response bodies.
 - PII beyond userId.
@@ -1533,33 +1558,33 @@ Every log entry includes:
 
 ## 16. Accessibility
 
-| Requirement | Implementation |
-|---|---|
-| **Keyboard navigation** | All interactive elements focusable; Tab order follows visual layout. Arrow keys navigate calendar grid cells. Enter opens events. |
-| **Screen reader support** | ARIA labels on event pills, grid cells, buttons. `role="grid"` on calendar with `role="gridcell"` on day cells. Live regions for toast notifications. |
-| **Color contrast** | All text/background pairs meet WCAG AA (4.5:1 minimum). Event colors always paired with accessible text. |
-| **Focus management** | Focus trapped in modals/drawers (via Radix UI Dialog). Focus restored to trigger element on close. |
-| **Reduced motion** | `prefers-reduced-motion: reduce` disables all Framer Motion animations. Replaced with instant opacity transitions. |
-| **Time format** | Respects user's 12h/24h preference across the entire UI. |
+| Requirement                  | Implementation                                                                                                                                                       |
+| ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Keyboard navigation**      | All interactive elements focusable; Tab order follows visual layout. Arrow keys navigate calendar grid cells. Enter opens events.                                    |
+| **Screen reader support**    | ARIA labels on event pills, grid cells, buttons. `role="grid"` on calendar with `role="gridcell"` on day cells. Live regions for toast notifications.                |
+| **Color contrast**           | All text/background pairs meet WCAG AA (4.5:1 minimum). Event colors always paired with accessible text.                                                             |
+| **Focus management**         | Focus trapped in modals/drawers (via Radix UI Dialog). Focus restored to trigger element on close.                                                                   |
+| **Reduced motion**           | `prefers-reduced-motion: reduce` disables all Framer Motion animations. Replaced with instant opacity transitions.                                                   |
+| **Time format**              | Respects user's 12h/24h preference across the entire UI.                                                                                                             |
 | **Drag & Drop alternatives** | All DnD actions have keyboard equivalents: arrow keys to move focus, Enter to pick up, arrows to move, Enter to drop, Escape to cancel. Context menu as alternative. |
-| **Skip navigation** | "Skip to main content" link as first focusable element. |
-| **Error announcements** | Form validation errors announced via `aria-live="assertive"` regions. |
+| **Skip navigation**          | "Skip to main content" link as first focusable element.                                                                                                              |
+| **Error announcements**      | Form validation errors announced via `aria-live="assertive"` regions.                                                                                                |
 
 ---
 
 ## 17. Performance Targets
 
-| Metric | Target |
-|---|---|
-| LCP (Largest Contentful Paint) | < 1.5s |
-| INP (Interaction to Next Paint) | < 100ms |
-| CLS (Cumulative Layout Shift) | < 0.05 |
-| Bundle size (initial JS, gzipped) | < 150 KB |
-| API response (list endpoints, p95) | < 150ms |
-| API response (single item, p95) | < 50ms |
+| Metric                              | Target         |
+| ----------------------------------- | -------------- |
+| LCP (Largest Contentful Paint)      | < 1.5s         |
+| INP (Interaction to Next Paint)     | < 100ms        |
+| CLS (Cumulative Layout Shift)       | < 0.05         |
+| Bundle size (initial JS, gzipped)   | < 150 KB       |
+| API response (list endpoints, p95)  | < 150ms        |
+| API response (single item, p95)     | < 50ms         |
 | Calendar render (month, 100 events) | < 16ms (60fps) |
-| Time to Interactive | < 2.0s |
-| SSE reconnection | < 5s |
+| Time to Interactive                 | < 2.0s         |
+| SSE reconnection                    | < 5s           |
 
 ### Performance Strategies
 
@@ -1611,20 +1636,20 @@ Every log entry includes:
 
 ### 18.4 E2E Tests (Playwright)
 
-| Scenario | Priority | Coverage |
-|---|---|---|
-| Sign up → create first event → view in month view | P0 | Critical path |
-| Login → logout → login again | P0 | Auth flow |
-| Create recurring event → edit single instance → verify series intact | P0 | Recurrence scope |
-| Create task → check off → verify in done filter | P0 | Task lifecycle |
-| Drag event to new time slot in week view | P1 | DnD |
-| Cmd+K search → navigate to result | P1 | Search |
-| Create reminder → verify in-app toast fires | P1 | Notifications |
-| Mobile: agenda view navigation + task panel toggle | P1 | Responsive |
-| OAuth login with Google (mocked provider) | P1 | OAuth |
-| Password reset flow | P1 | Password recovery |
-| Category create → assign to event → delete category → verify reassignment | P2 | Categories |
-| Keyboard-only: navigate calendar, create event, complete task | P2 | Accessibility |
+| Scenario                                                                  | Priority | Coverage          |
+| ------------------------------------------------------------------------- | -------- | ----------------- |
+| Sign up → create first event → view in month view                         | P0       | Critical path     |
+| Login → logout → login again                                              | P0       | Auth flow         |
+| Create recurring event → edit single instance → verify series intact      | P0       | Recurrence scope  |
+| Create task → check off → verify in done filter                           | P0       | Task lifecycle    |
+| Drag event to new time slot in week view                                  | P1       | DnD               |
+| Cmd+K search → navigate to result                                         | P1       | Search            |
+| Create reminder → verify in-app toast fires                               | P1       | Notifications     |
+| Mobile: agenda view navigation + task panel toggle                        | P1       | Responsive        |
+| OAuth login with Google (mocked provider)                                 | P1       | OAuth             |
+| Password reset flow                                                       | P1       | Password recovery |
+| Category create → assign to event → delete category → verify reassignment | P2       | Categories        |
+| Keyboard-only: navigate calendar, create event, complete task             | P2       | Accessibility     |
 
 ### 18.5 CI Pipeline (GitHub Actions)
 
@@ -1641,6 +1666,7 @@ Every log entry includes:
 ```
 
 **Coverage Requirements:**
+
 - Unit tests: > 80% line coverage on `services/` and `lib/`.
 - Integration tests: > 70% coverage on components.
 - E2E: All P0 scenarios must pass before merge.
@@ -1651,14 +1677,15 @@ Every log entry includes:
 
 ### 19.1 Managed Deployment (Primary)
 
-| Component | Service | Configuration |
-|---|---|---|
-| Frontend (SPA) | Vercel | Auto-deploy from `main` branch. Framework: Vite. Build command: `pnpm turbo build --filter=web`. |
-| API Server | Railway | Dockerfile deployment. Auto-scaling. Health check: `/api/v1/health`. |
-| PostgreSQL | Railway (managed) | 16.x, 1GB RAM minimum. Daily automated backups. |
-| Redis | Railway (managed) | 7.x, 256MB minimum. Persistence: RDB snapshots. |
+| Component      | Service           | Configuration                                                                                    |
+| -------------- | ----------------- | ------------------------------------------------------------------------------------------------ |
+| Frontend (SPA) | Vercel            | Auto-deploy from `main` branch. Framework: Vite. Build command: `pnpm turbo build --filter=web`. |
+| API Server     | Railway           | Dockerfile deployment. Auto-scaling. Health check: `/api/v1/health`.                             |
+| PostgreSQL     | Railway (managed) | 16.x, 1GB RAM minimum. Daily automated backups.                                                  |
+| Redis          | Railway (managed) | 7.x, 256MB minimum. Persistence: RDB snapshots.                                                  |
 
 **Environment separation:**
+
 - `production` — `main` branch, custom domain.
 - `staging` — `staging` branch, subdomain.
 - `preview` — per PR, ephemeral.
@@ -1676,7 +1703,7 @@ services:
       context: .
       dockerfile: apps/web/Dockerfile
     ports:
-      - "3000:80"
+      - '3000:80'
     depends_on:
       - api
     environment:
@@ -1687,7 +1714,7 @@ services:
       context: .
       dockerfile: apps/api/Dockerfile
     ports:
-      - "4000:4000"
+      - '4000:4000'
     depends_on:
       db:
         condition: service_healthy
@@ -1696,7 +1723,7 @@ services:
     env_file:
       - .env
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:4000/api/v1/health"]
+      test: ['CMD', 'curl', '-f', 'http://localhost:4000/api/v1/health']
       interval: 30s
       timeout: 10s
       retries: 3
@@ -1710,7 +1737,7 @@ services:
       POSTGRES_USER: calley
       POSTGRES_PASSWORD: ${DB_PASSWORD}
     healthcheck:
-      test: ["CMD-ARGS", "pg_isready", "-U", "calley"]
+      test: ['CMD-ARGS', 'pg_isready', '-U', 'calley']
       interval: 10s
       timeout: 5s
       retries: 5
@@ -1721,7 +1748,7 @@ services:
       - redisdata:/data
     command: redis-server --requirepass ${REDIS_PASSWORD} --appendonly yes
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      test: ['CMD', 'redis-cli', '-a', '${REDIS_PASSWORD}', 'ping']
       interval: 10s
       timeout: 5s
       retries: 5
@@ -1729,8 +1756,8 @@ services:
   nginx:
     image: nginx:alpine
     ports:
-      - "80:80"
-      - "443:443"
+      - '80:80'
+      - '443:443'
     volumes:
       - ./docker/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./docker/certs:/etc/nginx/certs:ro
@@ -1802,24 +1829,26 @@ The API server handles `SIGTERM` and `SIGINT`:
 ### 20.2 Structured Logs
 
 All logs output as JSON (Pino) to stdout. In production:
+
 - Managed deployment: Railway captures stdout automatically. Use Railway's log viewer or forward to a log aggregator.
 - Docker: Use `docker logs` or configure a log driver (e.g., Loki, Datadog).
 
 ### 20.3 Key Metrics to Track
 
-| Metric | Source | Alert Threshold |
-|---|---|---|
-| API error rate (5xx) | Pino logs | > 1% of requests |
-| API latency (p95) | Pino logs | > 500ms |
-| Failed login rate | Audit log | > 50/hour |
-| BullMQ job failure rate | BullMQ events | > 5% |
-| Active SSE connections | In-memory counter | > 1000 |
-| DB connection pool utilization | Drizzle/pg pool | > 80% |
-| Redis memory usage | Redis INFO | > 80% of limit |
+| Metric                         | Source            | Alert Threshold  |
+| ------------------------------ | ----------------- | ---------------- |
+| API error rate (5xx)           | Pino logs         | > 1% of requests |
+| API latency (p95)              | Pino logs         | > 500ms          |
+| Failed login rate              | Audit log         | > 50/hour        |
+| BullMQ job failure rate        | BullMQ events     | > 5%             |
+| Active SSE connections         | In-memory counter | > 1000           |
+| DB connection pool utilization | Drizzle/pg pool   | > 80%            |
+| Redis memory usage             | Redis INFO        | > 80% of limit   |
 
 ### 20.4 Error Tracking (Optional)
 
 For production, optionally integrate Sentry:
+
 - Frontend: `@sentry/react` with React error boundary integration.
 - Backend: `@sentry/node` with Hono middleware.
 - Environment-gated: only active when `SENTRY_DSN` is set.
@@ -1830,11 +1859,11 @@ For production, optionally integrate Sentry:
 
 ### 21.1 Database Backups
 
-| Strategy | Frequency | Retention | Method |
-|---|---|---|---|
-| Automated (Railway) | Daily | 7 days | Railway managed backups |
-| Manual (self-hosted) | Daily at 3:00 AM UTC | 30 days | `pg_dump` via cron, stored in S3-compatible storage |
-| Point-in-time recovery | Continuous | 7 days | WAL archiving (self-hosted only) |
+| Strategy               | Frequency            | Retention | Method                                              |
+| ---------------------- | -------------------- | --------- | --------------------------------------------------- |
+| Automated (Railway)    | Daily                | 7 days    | Railway managed backups                             |
+| Manual (self-hosted)   | Daily at 3:00 AM UTC | 30 days   | `pg_dump` via cron, stored in S3-compatible storage |
+| Point-in-time recovery | Continuous           | 7 days    | WAL archiving (self-hosted only)                    |
 
 ### 21.2 Recovery Procedures
 
@@ -1846,6 +1875,7 @@ For production, optionally integrate Sentry:
 ### 21.3 Reminder Recovery on Startup
 
 On API server startup:
+
 1. Query all Reminders where `sentAt IS NULL` and `triggerAt > now - 5 minutes`.
 2. Re-enqueue each as a BullMQ delayed job.
 3. For reminders where `triggerAt < now` (missed during downtime), send immediately.
@@ -1913,32 +1943,32 @@ LOG_LEVEL=info                                      # debug | info | warn | erro
 
 ### 22.3 Required External Accounts
 
-| Service | Purpose | Required for Dev? |
-|---|---|---|
-| Google Cloud Console | OAuth Client ID/Secret | Only if testing Google OAuth |
-| GitHub OAuth Apps | OAuth Client ID/Secret | Only if testing GitHub OAuth |
-| Resend | Transactional email | Only if testing email (can use console logging fallback) |
-| Railway | Managed deployment | No (use Docker for local) |
-| Vercel | Frontend deployment | No (use `vite dev` locally) |
+| Service              | Purpose                | Required for Dev?                                        |
+| -------------------- | ---------------------- | -------------------------------------------------------- |
+| Google Cloud Console | OAuth Client ID/Secret | Only if testing Google OAuth                             |
+| GitHub OAuth Apps    | OAuth Client ID/Secret | Only if testing GitHub OAuth                             |
+| Resend               | Transactional email    | Only if testing email (can use console logging fallback) |
+| Railway              | Managed deployment     | No (use Docker for local)                                |
+| Vercel               | Frontend deployment    | No (use `vite dev` locally)                              |
 
 ---
 
 ## 23. Future Enhancements
 
-| Feature | Target Version | Complexity |
-|---|---|---|
-| Shared / collaborative calendars | v2 | High |
-| Google Calendar / iCal sync (CalDAV) | v2 | High |
-| Meeting invite emails (ICS attachment) | v2 | Medium |
-| Time blocking from task list (drag task → calendar) | v2 | Medium |
-| Kanban view for tasks | v2 | Medium |
-| Calendar analytics (time tracking reports) | v2 | Medium |
-| Offline support (Service Worker + IndexedDB) | v2 | High |
-| Dark mode theme | v2 | Low |
-| AI scheduling suggestions | v3 | High |
-| Native mobile apps (React Native) | v3 | Very High |
+| Feature                                             | Target Version | Complexity |
+| --------------------------------------------------- | -------------- | ---------- |
+| Shared / collaborative calendars                    | v2             | High       |
+| Google Calendar / iCal sync (CalDAV)                | v2             | High       |
+| Meeting invite emails (ICS attachment)              | v2             | Medium     |
+| Time blocking from task list (drag task → calendar) | v2             | Medium     |
+| Kanban view for tasks                               | v2             | Medium     |
+| Calendar analytics (time tracking reports)          | v2             | Medium     |
+| Offline support (Service Worker + IndexedDB)        | v2             | High       |
+| Dark mode theme                                     | v2             | Low        |
+| AI scheduling suggestions                           | v3             | High       |
+| Native mobile apps (React Native)                   | v3             | Very High  |
 
 ---
 
-*Spec version 2.0 — February 2026*
-*Authored for production deployment with security-first design.*
+_Spec version 2.0 — February 2026_
+_Authored for production deployment with security-first design._

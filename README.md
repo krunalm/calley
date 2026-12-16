@@ -27,7 +27,7 @@ A modern, production-grade calendar web application for managing events, tasks, 
 | Routing     | TanStack Router (file-based)                               |
 | Forms       | React Hook Form + Zod                                      |
 | DnD         | @dnd-kit/core                                              |
-| Backend     | Hono 4.x, Node.js 22                                       |
+| Backend     | Hono 5.x, Node.js 22                                       |
 | Database    | PostgreSQL 16, Drizzle ORM                                 |
 | Cache/Queue | Redis 7, BullMQ                                            |
 | Auth        | Lucia Auth v3, Arctic.js (OAuth)                           |

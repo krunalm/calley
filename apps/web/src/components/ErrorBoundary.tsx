@@ -9,6 +9,9 @@ interface ErrorBoundaryProps {
   children: ReactNode;
   /** Optional fallback UI. If not provided, the default error card is shown. */
   fallback?: ReactNode;
+  /** Try again when this changes, for something that is opened anew. */
+  resetKey?: unknown;
+  onError?: (error: Error) => void;
 }
 
 interface ErrorBoundaryState {
@@ -35,6 +38,11 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     // Log to console in development; in production this would go to Sentry
     console.error('[ErrorBoundary] Caught error:', error, errorInfo);
+    this.props.onError?.(error);
+  }
+
+  componentDidUpdate(previous: ErrorBoundaryProps) {
+    if (this.state.hasError && previous.resetKey !== this.props.resetKey) this.handleRetry();
   }
 
   handleRetry = () => {
@@ -43,7 +51,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
   render() {
     if (this.state.hasError) {
-      if (this.props.fallback) {
+      if (this.props.fallback !== undefined) {
         return this.props.fallback;
       }
 

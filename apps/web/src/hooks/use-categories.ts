@@ -1,8 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { formatInTimeZone } from 'date-fns-tz';
+import { useMemo } from 'react';
 import { toast } from 'sonner';
 
-import { apiClient, ApiError } from '@/lib/api-client';
+import { apiClient } from '@/lib/api-client';
+import { toastMutationError } from '@/lib/mutation-error';
+import { optimisticId } from '@/lib/occurrence';
 import { queryKeys } from '@/lib/query-keys';
 
 import type { CalendarCategory, CreateCategoryInput, UpdateCategoryInput } from '@calley/shared';
@@ -15,6 +17,19 @@ export function useCategories() {
   });
 }
 
+const NO_CATEGORIES: CalendarCategory[] = [];
+
+/** The user's calendars; a stable empty list until they have loaded. */
+export function useCategoryList(): CalendarCategory[] {
+  return useCategories().data ?? NO_CATEGORIES;
+}
+
+/** The user's calendars by id. */
+export function useCategoryMap(): Map<string, CalendarCategory> {
+  const categories = useCategoryList();
+  return useMemo(() => new Map(categories.map((c) => [c.id, c])), [categories]);
+}
+
 export function useCreateCategory() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -25,15 +40,15 @@ export function useCreateCategory() {
       const previous = queryClient.getQueryData<CalendarCategory[]>(queryKeys.categories.all);
 
       const placeholder: CalendarCategory = {
-        id: `optimistic-${Date.now()}`,
+        id: optimisticId(),
         userId: '',
         name: newData.name,
         color: newData.color,
         isDefault: false,
         visible: true,
         sortOrder: (previous?.length ?? 0) + 1,
-        createdAt: formatInTimeZone(new Date(), 'UTC', "yyyy-MM-dd'T'HH:mm:ssXXX"),
-        updatedAt: formatInTimeZone(new Date(), 'UTC', "yyyy-MM-dd'T'HH:mm:ssXXX"),
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
       };
 
       queryClient.setQueryData<CalendarCategory[]>(queryKeys.categories.all, (old) =>
@@ -49,8 +64,7 @@ export function useCreateCategory() {
       if (context?.previous) {
         queryClient.setQueryData(queryKeys.categories.all, context.previous);
       }
-      if (err instanceof ApiError && err.status === 429) return;
-      toast.error('Failed to create calendar');
+      toastMutationError(err, 'Failed to create calendar');
     },
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.categories.all });
@@ -78,7 +92,7 @@ export function useUpdateCategory() {
             ? {
                 ...cat,
                 ...data,
-                updatedAt: formatInTimeZone(new Date(), 'UTC', "yyyy-MM-dd'T'HH:mm:ssXXX"),
+                updatedAt: new Date().toISOString(),
               }
             : cat,
         ),
@@ -93,8 +107,7 @@ export function useUpdateCategory() {
       if (context?.previous) {
         queryClient.setQueryData(queryKeys.categories.all, context.previous);
       }
-      if (err instanceof ApiError && err.status === 429) return;
-      toast.error('Failed to update calendar');
+      toastMutationError(err, 'Failed to update calendar');
     },
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.categories.all });
@@ -126,8 +139,7 @@ export function useDeleteCategory() {
       if (context?.previous) {
         queryClient.setQueryData(queryKeys.categories.all, context.previous);
       }
-      if (err instanceof ApiError && err.status === 429) return;
-      toast.error('Failed to delete calendar');
+      toastMutationError(err, 'Failed to delete calendar');
     },
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.categories.all });

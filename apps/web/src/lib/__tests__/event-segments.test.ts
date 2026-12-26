@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { segmentEventForDay } from '../event-segments';
+import { layoutSegments, segmentEventForDay } from '../event-segments';
 
 import type { Event } from '@calley/shared';
 
@@ -18,6 +18,7 @@ function makeEvent(overrides: Partial<Event> = {}): Event {
     color: null,
     visibility: 'private',
     rrule: null,
+    timezone: null,
     exDates: [],
     recurringEventId: null,
     originalDate: null,
@@ -29,43 +30,37 @@ function makeEvent(overrides: Partial<Event> = {}): Event {
 }
 
 const UTC = 'UTC';
-const DAY_ONE = new Date('2026-03-15T00:00:00Z');
-const DAY_TWO = new Date('2026-03-16T00:00:00Z');
+const DAY_ONE = new Date(2026, 2, 15);
+const DAY_TWO = new Date(2026, 2, 16);
 
 describe('segmentEventForDay', () => {
-  it('clamps a cross-midnight event to midnight on its start day', () => {
+  it('clips a cross-midnight event to each of its days, keeping the event itself whole', () => {
     const event = makeEvent();
 
-    const segment = segmentEventForDay(event, DAY_ONE, UTC);
-
-    expect(segment).not.toBeNull();
-    expect(segment!.startAt).toBe('2026-03-15T23:00:00.000Z');
-    expect(segment!.endAt).toBe('2026-03-15T23:59:59.999Z');
-  });
-
-  it('clamps the same event to midnight-to-end on the following day', () => {
-    const event = makeEvent();
-
-    const segment = segmentEventForDay(event, DAY_TWO, UTC);
-
-    expect(segment).not.toBeNull();
-    expect(segment!.startAt).toBe('2026-03-16T00:00:00.000Z');
-    expect(segment!.endAt).toBe('2026-03-16T01:00:00.000Z');
-  });
-
-  it('returns the event untouched when it fits inside the day', () => {
-    const event = makeEvent({
-      startAt: '2026-03-15T10:00:00.000Z',
-      endAt: '2026-03-15T11:00:00.000Z',
+    expect(segmentEventForDay(event, DAY_ONE, UTC)).toEqual({
+      event,
+      startMinutes: 23 * 60,
+      endMinutes: 24 * 60,
+      isStart: true,
+      isEnd: false,
     });
+    expect(segmentEventForDay(event, DAY_TWO, UTC)).toEqual({
+      event,
+      startMinutes: 0,
+      endMinutes: 60,
+      isStart: false,
+      isEnd: true,
+    });
+  });
 
-    expect(segmentEventForDay(event, DAY_ONE, UTC)).toBe(event);
+  it('places an event by the clock in the given timezone', () => {
+    // 23:00–01:00 UTC is 19:00–21:00 in New York (EDT)
+    const segment = segmentEventForDay(makeEvent(), DAY_ONE, 'America/New_York');
+    expect(segment).toMatchObject({ startMinutes: 19 * 60, endMinutes: 21 * 60, isEnd: true });
   });
 
   it('returns null when the event has no overlap with the day', () => {
-    const event = makeEvent();
-
-    expect(segmentEventForDay(event, new Date('2026-03-20T00:00:00Z'), UTC)).toBeNull();
+    expect(segmentEventForDay(makeEvent(), new Date(2026, 2, 20), UTC)).toBeNull();
   });
 
   it('returns null for an event ending exactly at the day midnight', () => {
@@ -73,13 +68,42 @@ describe('segmentEventForDay', () => {
       startAt: '2026-03-15T22:00:00.000Z',
       endAt: '2026-03-16T00:00:00.000Z',
     });
-
     expect(segmentEventForDay(event, DAY_TWO, UTC)).toBeNull();
+    expect(segmentEventForDay(event, DAY_ONE, UTC)).toMatchObject({ isEnd: true });
   });
 
-  it('passes all-day events through unchanged', () => {
-    const event = makeEvent({ isAllDay: true });
+  it('leaves all-day events to the all-day row', () => {
+    expect(segmentEventForDay(makeEvent({ isAllDay: true }), DAY_ONE, UTC)).toBeNull();
+  });
+});
 
-    expect(segmentEventForDay(event, DAY_ONE, UTC)).toBe(event);
+describe('layoutSegments', () => {
+  const segment = (id: string, startMinutes: number, endMinutes: number) => ({
+    event: makeEvent({ id }),
+    startMinutes,
+    endMinutes,
+    isStart: true,
+    isEnd: true,
+  });
+  const layout = (...segments: ReturnType<typeof segment>[]) =>
+    Object.fromEntries(
+      layoutSegments(segments, 30).map((s) => [s.event.id, [s.column, s.columnCount]]),
+    );
+
+  it('gives separate events the full width', () => {
+    expect(layout(segment('a', 0, 60), segment('b', 60, 120))).toEqual({ a: [0, 1], b: [0, 1] });
+  });
+
+  it('gives everything in a chain of overlaps the same width', () => {
+    // c overlaps b but not a; sized by its own neighbours it would be wider than b
+    expect(layout(segment('a', 0, 60), segment('b', 30, 120), segment('c', 90, 150))).toEqual({
+      a: [0, 2],
+      b: [1, 2],
+      c: [0, 2],
+    });
+  });
+
+  it('counts a short event as long as it is drawn', () => {
+    expect(layout(segment('a', 0, 5), segment('b', 10, 60))).toEqual({ a: [0, 2], b: [1, 2] });
   });
 });

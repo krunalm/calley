@@ -92,7 +92,8 @@ export function usePushNotifications() {
         throw new Error('Notification permission denied');
       }
 
-      // Get service worker registration
+      // Fails here when the worker cannot be installed; `ready` alone would wait forever
+      await navigator.serviceWorker.register('/sw.js');
       const registration = await navigator.serviceWorker.ready;
 
       // Subscribe to push

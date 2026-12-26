@@ -2,11 +2,12 @@ import { useQuery } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 
 import { apiClient } from '@/lib/api-client';
+import { STORAGE_KEYS } from '@/lib/device-data';
 import { queryKeys } from '@/lib/query-keys';
 
 import type { SearchResults } from '@calley/shared';
 
-const RECENT_SEARCHES_KEY = 'calley_recent_searches';
+const RECENT_SEARCHES_KEY = STORAGE_KEYS.recentSearches;
 const MAX_RECENT = 5;
 
 /**

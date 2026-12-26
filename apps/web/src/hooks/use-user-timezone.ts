@@ -1,4 +1,5 @@
 import { useCurrentUser } from '@/hooks/use-auth';
+import { browserTimezone } from '@/lib/browser-timezone';
 
 /**
  * Returns the authenticated user's timezone from their profile,
@@ -6,5 +7,5 @@ import { useCurrentUser } from '@/hooks/use-auth';
  */
 export function useUserTimezone(): string {
   const { data: user } = useCurrentUser();
-  return user?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return user?.timezone ?? browserTimezone();
 }

@@ -7,7 +7,7 @@ export const Route = createLazyFileRoute('/_app/settings/notifications')({
   component: NotificationsPage,
 });
 
-export default function NotificationsPage() {
+function NotificationsPage() {
   return (
     <SettingsLayout>
       <NotificationSettings />

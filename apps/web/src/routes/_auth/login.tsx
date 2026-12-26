@@ -7,11 +7,12 @@ export const Route = createFileRoute('/_auth/login')({
 });
 
 /**
- * Human-readable messages for the `?error=` values the OAuth callbacks append
- * when a provider sign-in cannot complete. Without these the user landed back
- * on a bare login form with no explanation at all.
+ * Human-readable messages for the `?error=` values the login page is opened with: by
+ * the OAuth callbacks when a provider sign-in cannot complete, and by the app when the
+ * session ends.
  */
-const OAUTH_ERROR_MESSAGES: Record<string, string> = {
+const ERROR_MESSAGES: Record<string, string> = {
+  session_expired: 'Your session has expired. Please sign in again.',
   oauth_failed: 'Sign-in with the provider failed. Please try again.',
   oauth_no_email:
     'That account does not expose a verified email address. Add one on the provider and try again.',
@@ -22,7 +23,7 @@ const OAUTH_ERROR_MESSAGES: Record<string, string> = {
 
 function LoginPage() {
   const search = useSearch({ strict: false }) as { error?: string };
-  const oauthError = search.error ? OAUTH_ERROR_MESSAGES[search.error] : undefined;
+  const error = search.error ? ERROR_MESSAGES[search.error] : undefined;
 
   return (
     <div className="space-y-6">
@@ -31,12 +32,12 @@ function LoginPage() {
         <p className="text-sm text-[var(--muted-foreground)]">Sign in to your account</p>
       </div>
 
-      {oauthError && (
+      {error && (
         <p
           role="alert"
           className="rounded-[var(--radius)] border border-[var(--destructive)]/40 px-4 py-3 text-sm text-[var(--destructive)]"
         >
-          {oauthError}
+          {error}
         </p>
       )}
 

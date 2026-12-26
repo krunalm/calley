@@ -1,4 +1,4 @@
-import { GripVertical, Pencil, Plus, Trash2 } from 'lucide-react';
+import { Pencil, Plus, Trash2 } from 'lucide-react';
 import { lazy, memo, Suspense, useCallback, useState } from 'react';
 
 import { DEFAULT_CATEGORY_COLOR } from '@calley/shared';
@@ -19,7 +19,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
 import {
-  useCategories,
+  useCategoryList,
   useCreateCategory,
   useDeleteCategory,
   useUpdateCategory,
@@ -28,7 +28,7 @@ import {
 import type { CalendarCategory } from '@calley/shared';
 
 export const CalendarSettings = memo(function CalendarSettings() {
-  const { data: categories = [] } = useCategories();
+  const categories = useCategoryList();
   const createCategory = useCreateCategory();
   const updateCategory = useUpdateCategory();
   const deleteCategory = useDeleteCategory();
@@ -116,7 +116,6 @@ export const CalendarSettings = memo(function CalendarSettings() {
             className="flex items-center justify-between rounded-[var(--radius)] border border-[var(--border)] px-4 py-3"
           >
             <div className="flex items-center gap-3">
-              <GripVertical className="h-4 w-4 cursor-grab text-[var(--muted-foreground)]" />
               <span
                 className="h-4 w-4 shrink-0 rounded-sm"
                 style={{ backgroundColor: cat.color }}

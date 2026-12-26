@@ -362,6 +362,7 @@ describe('SignupForm', () => {
         name: 'Test User',
         email: 'test@example.com',
         password: 'securepassword123',
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       });
     });
 

@@ -1,224 +1,239 @@
-import { parseISO } from 'date-fns';
-import { formatInTimeZone } from 'date-fns-tz';
+import { format, isSameDay } from 'date-fns';
 import { Calendar, Clock, Copy, Download, MapPin, Pencil, Repeat, Trash2 } from 'lucide-react';
-import { useCallback, useState } from 'react';
+import { useState } from 'react';
+import { toast } from 'sonner';
 
 import { RecurrenceScopeDialog } from '@/components/calendar/RecurrenceScopeDialog';
 import { Button } from '@/components/ui/button';
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/Popover';
-import { useCategories } from '@/hooks/use-categories';
-import { useDeleteEvent } from '@/hooks/use-event-mutations';
+import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/Popover';
+import { useCategoryMap } from '@/hooks/use-categories';
+import { useDisplayPreferences } from '@/hooks/use-display-preferences';
+import { useDeleteEvent, useDuplicateEvent } from '@/hooks/use-event-mutations';
 import { useUserTimezone } from '@/hooks/use-user-timezone';
-import { apiClient } from '@/lib/api-client';
+import { API_URL } from '@/lib/api-client';
+import { eventTimeLabel, timePattern, toCalendarDate } from '@/lib/calendar-dates';
+import { descriptionToText } from '@/lib/description';
+import { isSeries } from '@/lib/occurrence';
 import { useUIStore } from '@/stores/ui-store';
 
-import type { EditScope, Event } from '@calley/shared';
+import type { TimeFormat } from '@/lib/calendar-dates';
+import type { Event } from '@calley/shared';
 
 interface EventDetailPopoverProps {
   event: Event;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** The element to open next to, containing the `PopoverTrigger` */
   children: React.ReactNode;
 }
 
+/**
+ * Details of an event with the actions on it. There is one per event on screen, so the
+ * contents and their data are only set up once it is opened.
+ */
 export function EventDetailPopover({
   event,
   open,
   onOpenChange,
   children,
 }: EventDetailPopoverProps) {
-  const userTimezone = useUserTimezone();
-  const { openEventDrawer } = useUIStore();
-  const deleteEvent = useDeleteEvent();
-  const { data: categories = [] } = useCategories();
-
-  const [scopeDialogOpen, setScopeDialogOpen] = useState(false);
-
-  const category = categories.find((c) => c.id === event.categoryId);
-  const color = event.color ?? category?.color ?? 'var(--primary)';
-  const isRecurring = !!event.rrule || !!event.recurringEventId || event.isRecurringInstance;
-
-  // Format date/time
-  const startDate = parseISO(event.startAt);
-  const endDate = parseISO(event.endAt);
-  const dateLabel = event.isAllDay
-    ? formatInTimeZone(startDate, userTimezone, 'EEEE, MMMM d, yyyy')
-    : formatInTimeZone(startDate, userTimezone, 'EEEE, MMMM d, yyyy');
-  const timeLabel = event.isAllDay
-    ? 'All day'
-    : `${formatInTimeZone(startDate, userTimezone, 'h:mm a')} – ${formatInTimeZone(endDate, userTimezone, 'h:mm a')}`;
-
-  const handleEdit = useCallback(() => {
-    onOpenChange(false);
-    openEventDrawer({
-      eventId: event.recurringEventId ?? event.id,
-      instanceDate: event.isRecurringInstance ? (event.instanceDate ?? event.startAt) : undefined,
-    });
-  }, [event, onOpenChange, openEventDrawer]);
-
-  const handleDuplicate = useCallback(async () => {
-    onOpenChange(false);
-    try {
-      await apiClient.post(`/events/${event.id}/duplicate`, undefined);
-    } catch {
-      // Error handled by api client
-    }
-  }, [event.id, onOpenChange]);
-
-  const handleExportIcs = useCallback(async () => {
-    try {
-      const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000';
-      const res = await fetch(`${API_URL}/events/${event.id}/ics`, {
-        credentials: 'include',
-      });
-      if (!res.ok) return;
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${event.title.replace(/[^a-zA-Z0-9-_ ]/g, '').trim() || 'event'}.ics`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-    } catch {
-      // Silently fail — download errors are not critical
-    }
-  }, [event.id, event.title]);
-
-  const handleDeleteClick = useCallback(() => {
-    if (isRecurring) {
-      setScopeDialogOpen(true);
-    } else {
-      onOpenChange(false);
-      deleteEvent.mutate({ eventId: event.id });
-    }
-  }, [event.id, isRecurring, onOpenChange, deleteEvent]);
-
-  const handleDeleteConfirm = useCallback(
-    (scope: EditScope) => {
-      setScopeDialogOpen(false);
-      onOpenChange(false);
-      deleteEvent.mutate({
-        eventId: event.recurringEventId ?? event.id,
-        scope,
-        instanceDate: event.instanceDate ?? event.startAt,
-      });
-    },
-    [event, onOpenChange, deleteEvent],
-  );
-
-  // Strip HTML tags for description preview
-  const descriptionPreview = event.description
-    ? event.description.replace(/<[^>]*>/g, '').slice(0, 200)
-    : null;
+  const [isChoosingScope, setIsChoosingScope] = useState(false);
 
   return (
     <>
       <Popover open={open} onOpenChange={onOpenChange}>
-        <PopoverTrigger asChild>{children}</PopoverTrigger>
-        <PopoverContent
-          className="w-80 p-0"
-          align="start"
-          sideOffset={4}
-          onOpenAutoFocus={(e) => e.preventDefault()}
-        >
-          {/* Color bar */}
-          <div className="h-2 rounded-t-[var(--radius)]" style={{ backgroundColor: color }} />
-
-          <div className="p-4">
-            {/* Title */}
-            <h3 className="text-sm font-semibold leading-tight">{event.title}</h3>
-
-            {/* Date & time */}
-            <div className="mt-2 space-y-1.5">
-              <div className="flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
-                <Calendar className="h-3.5 w-3.5 shrink-0" />
-                <span>{dateLabel}</span>
-              </div>
-              <div className="flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
-                <Clock className="h-3.5 w-3.5 shrink-0" />
-                <span>{timeLabel}</span>
-              </div>
-
-              {/* Location */}
-              {event.location && (
-                <div className="flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
-                  <MapPin className="h-3.5 w-3.5 shrink-0" />
-                  <span className="truncate">{event.location}</span>
-                </div>
-              )}
-
-              {/* Recurrence indicator */}
-              {isRecurring && (
-                <div className="flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
-                  <Repeat className="h-3.5 w-3.5 shrink-0" />
-                  <span>Recurring event</span>
-                </div>
-              )}
-
-              {/* Category */}
-              {category && (
-                <div className="flex items-center gap-2 text-xs text-[var(--muted-foreground)]">
-                  <span
-                    className="inline-block h-2.5 w-2.5 shrink-0 rounded-full"
-                    style={{ backgroundColor: category.color }}
-                  />
-                  <span>{category.name}</span>
-                </div>
-              )}
-            </div>
-
-            {/* Description preview */}
-            {descriptionPreview && (
-              <p className="mt-3 line-clamp-3 text-xs text-[var(--muted-foreground)]">
-                {descriptionPreview}
-              </p>
-            )}
-
-            {/* Actions */}
-            <div className="mt-4 flex items-center gap-1">
-              <Button variant="outline" size="sm" onClick={handleEdit} aria-label="Edit event">
-                <Pencil className="mr-1 h-3.5 w-3.5" />
-                Edit
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={handleDuplicate}
-                aria-label="Duplicate event"
-              >
-                <Copy className="mr-1 h-3.5 w-3.5" />
-                Duplicate
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={handleExportIcs}
-                aria-label="Export as ICS"
-              >
-                <Download className="h-3.5 w-3.5" />
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={handleDeleteClick}
-                className="ml-auto text-[var(--destructive)] hover:bg-[var(--destructive)]/10 hover:text-[var(--destructive)]"
-                aria-label="Delete event"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </Button>
-            </div>
-          </div>
-        </PopoverContent>
+        <PopoverAnchor asChild>{children}</PopoverAnchor>
+        {open && (
+          <EventDetails
+            event={event}
+            onClose={() => onOpenChange(false)}
+            onDeleteSeries={() => setIsChoosingScope(true)}
+          />
+        )}
       </Popover>
 
-      <RecurrenceScopeDialog
-        open={scopeDialogOpen}
-        onClose={() => setScopeDialogOpen(false)}
-        onConfirm={handleDeleteConfirm}
-        action="delete"
-      />
+      {isChoosingScope && (
+        <DeleteSeriesDialog event={event} onClose={() => setIsChoosingScope(false)} />
+      )}
     </>
+  );
+}
+
+function DeleteSeriesDialog({ event, onClose }: { event: Event; onClose: () => void }) {
+  const { mutate: deleteEvent } = useDeleteEvent();
+  return (
+    <RecurrenceScopeDialog
+      open
+      onClose={onClose}
+      onConfirm={(scope) =>
+        deleteEvent({
+          eventId: event.id,
+          scope,
+          instanceDate: event.instanceDate ?? event.startAt,
+        })
+      }
+      action="delete"
+    />
+  );
+}
+
+/** When the event takes place, naming both days if it ends on a later one. */
+function describeWhen(event: Event, timezone: string, timeFormat: TimeFormat) {
+  const start = toCalendarDate(event.startAt, timezone);
+  const end = toCalendarDate(event.endAt, timezone);
+  if (isSameDay(start, end)) {
+    return {
+      date: format(start, 'EEEE, MMMM d, yyyy'),
+      time: eventTimeLabel(event, timezone, timeFormat),
+    };
+  }
+
+  const date = `${format(start, 'EEE, MMM d')} – ${format(end, 'EEE, MMM d, yyyy')}`;
+  if (event.isAllDay) return { date, time: 'All day' };
+  const pattern = `MMM d, ${timePattern(timeFormat)}`;
+  return { date, time: `${format(start, pattern)} – ${format(end, pattern)}` };
+}
+
+/** Download the event for use in another calendar app. */
+async function downloadIcs(event: Event): Promise<void> {
+  try {
+    const res = await fetch(`${API_URL}/events/${event.id}/ics`, { credentials: 'include' });
+    if (!res.ok) throw new Error(`Export failed (${res.status})`);
+    const url = URL.createObjectURL(await res.blob());
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${event.title.replace(/[^\p{L}\p{N}\-_ ]/gu, '').trim() || 'event'}.ics`;
+    link.click();
+    URL.revokeObjectURL(url);
+  } catch {
+    toast.error('Failed to export event');
+  }
+}
+
+interface EventDetailsProps {
+  event: Event;
+  onClose: () => void;
+  onDeleteSeries: () => void;
+}
+
+function EventDetails({ event, onClose, onDeleteSeries }: EventDetailsProps) {
+  const timezone = useUserTimezone();
+  const { timeFormat } = useDisplayPreferences();
+  const openEventDrawer = useUIStore((s) => s.openEventDrawer);
+  const { mutate: deleteEvent } = useDeleteEvent();
+  const { mutate: duplicateEvent } = useDuplicateEvent();
+  const category = useCategoryMap().get(event.categoryId);
+
+  const when = describeWhen(event, timezone, timeFormat);
+  const description = descriptionToText(event.description);
+
+  const handleEdit = () => {
+    onClose();
+    openEventDrawer({ eventId: event.id, instanceDate: event.instanceDate });
+  };
+
+  const handleDuplicate = () => {
+    onClose();
+    duplicateEvent({ eventId: event.id, instanceDate: event.instanceDate });
+  };
+
+  const handleDelete = () => {
+    onClose();
+    if (isSeries(event)) onDeleteSeries();
+    else deleteEvent({ eventId: event.id });
+  };
+
+  return (
+    <PopoverContent
+      className="w-80 p-0"
+      align="start"
+      sideOffset={4}
+      aria-label={`Details of ${event.title}`}
+    >
+      {/* Color bar */}
+      <div
+        className="h-2 rounded-t-[var(--radius)]"
+        style={{ backgroundColor: event.color ?? category?.color ?? 'var(--primary)' }}
+      />
+
+      <div className="p-4">
+        <h3 className="break-words text-sm font-semibold leading-tight">{event.title}</h3>
+
+        <div className="mt-2 space-y-1.5 text-xs text-[var(--muted-foreground)]">
+          <div className="flex items-center gap-2">
+            <Calendar className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>{when.date}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>{when.time}</span>
+          </div>
+
+          {event.location && (
+            <div className="flex items-center gap-2">
+              <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">{event.location}</span>
+            </div>
+          )}
+
+          {isSeries(event) && (
+            <div className="flex items-center gap-2">
+              <Repeat className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Recurring event</span>
+            </div>
+          )}
+
+          {category && (
+            <div className="flex items-center gap-2">
+              <span
+                className="inline-block h-2.5 w-2.5 shrink-0 rounded-full"
+                style={{ backgroundColor: category.color }}
+              />
+              <span>{category.name}</span>
+            </div>
+          )}
+        </div>
+
+        {description && (
+          <p className="mt-3 line-clamp-3 whitespace-pre-line break-words text-xs text-[var(--muted-foreground)]">
+            {description}
+          </p>
+        )}
+
+        {/* Actions */}
+        <div className="mt-4 flex items-center gap-1">
+          <Button variant="outline" size="sm" onClick={handleEdit} aria-label="Edit event">
+            <Pencil className="mr-1 h-3.5 w-3.5" />
+            Edit
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={handleDuplicate}
+            aria-label="Duplicate event"
+          >
+            <Copy className="mr-1 h-3.5 w-3.5" />
+            Duplicate
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void downloadIcs(event)}
+            aria-label="Export as ICS"
+          >
+            <Download className="h-3.5 w-3.5" />
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={handleDelete}
+            className="ml-auto text-[var(--destructive)] hover:bg-[var(--destructive)]/10 hover:text-[var(--destructive)]"
+            aria-label="Delete event"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </Button>
+        </div>
+      </div>
+    </PopoverContent>
   );
 }

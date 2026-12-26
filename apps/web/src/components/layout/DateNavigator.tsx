@@ -2,18 +2,22 @@ import { endOfWeek, format, startOfWeek } from 'date-fns';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
+import { useDisplayPreferences } from '@/hooks/use-display-preferences';
 import { useCalendarStore } from '@/stores/calendar-store';
 
 export function DateNavigator() {
-  const { currentDate, view, navigate } = useCalendarStore();
+  const currentDate = useCalendarStore((s) => s.currentDate);
+  const view = useCalendarStore((s) => s.view);
+  const navigate = useCalendarStore((s) => s.navigate);
+  const { weekStartsOn } = useDisplayPreferences();
 
   function getTitle(): string {
     switch (view) {
       case 'month':
         return format(currentDate, 'MMMM yyyy');
       case 'week': {
-        const weekStart = startOfWeek(currentDate, { weekStartsOn: 0 });
-        const weekEnd = endOfWeek(currentDate, { weekStartsOn: 0 });
+        const weekStart = startOfWeek(currentDate, { weekStartsOn });
+        const weekEnd = endOfWeek(currentDate, { weekStartsOn });
         if (weekStart.getMonth() === weekEnd.getMonth()) {
           return `${format(weekStart, 'MMM d')} – ${format(weekEnd, 'd, yyyy')}`;
         }

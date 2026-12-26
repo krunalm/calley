@@ -20,6 +20,8 @@ export default defineConfig({
       routesDirectory: './src/routes',
       semicolons: true,
       quoteStyle: 'single',
+      // Each page is its own chunk: signing in must not wait for the calendar
+      autoCodeSplitting: true,
     }),
     react(),
     tailwindcss(),

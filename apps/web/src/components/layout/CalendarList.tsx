@@ -163,6 +163,7 @@ export const CalendarList = memo(function CalendarList({
                   </Popover>
                   <Input
                     ref={editInputRef}
+                    aria-label="Calendar name"
                     value={editName}
                     onChange={(e) => setEditName(e.target.value)}
                     className="h-6 flex-1 px-1.5 text-sm"
@@ -219,7 +220,7 @@ export const CalendarList = memo(function CalendarList({
               </button>
 
               {/* Three-dot menu */}
-              <div className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 transition-opacity group-hover:opacity-100">
+              <div className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100 has-[[data-state=open]]:opacity-100">
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
                     <Button

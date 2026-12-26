@@ -1,103 +1,76 @@
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { addDays, eachDayOfInterval, format, isSameDay, parseISO, subDays } from 'date-fns';
-import { toZonedTime } from 'date-fns-tz';
+import { addDays, eachDayOfInterval, format, isSameDay, subDays } from 'date-fns';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import { useCategories } from '@/hooks/use-categories';
-import { useEvents } from '@/hooks/use-events';
-import { useToggleTask } from '@/hooks/use-task-mutations';
+import { Button } from '@/components/ui/button';
+import { calendarTaskFilter, useTaskActions } from '@/hooks/use-calendar-tasks';
+import { useCategoryMap } from '@/hooks/use-categories';
+import { useEventsByDate } from '@/hooks/use-events';
 import { useTasksByDate } from '@/hooks/use-tasks';
+import { useToday } from '@/hooks/use-today';
 import { useUserTimezone } from '@/hooks/use-user-timezone';
+import { dateKey, dayRange } from '@/lib/calendar-dates';
 import { useCalendarStore } from '@/stores/calendar-store';
 import { useUIStore } from '@/stores/ui-store';
 
 import { AgendaGroup } from './AgendaGroup';
+import { CalendarLoadError } from './CalendarLoadError';
 
-import type { CalendarCategory, Event, Task } from '@calley/shared';
+import type { Event, Task } from '@calley/shared';
 
 /** Number of days to load in each direction from the current date */
-const INITIAL_DAYS_FORWARD = 30;
-const INITIAL_DAYS_BACK = 7;
+const DAYS_BACK = 7;
+const DAYS_FORWARD = 30;
 const LOAD_MORE_DAYS = 30;
 
+/** Scrolling stops loading here: the API lists at most 400 days at a time. */
+const MAX_DAYS_FORWARD = 390;
+
+const NO_EVENTS: Event[] = [];
+const NO_TASKS: Task[] = [];
+
 export function AgendaView() {
-  const { currentDate } = useCalendarStore();
-  const { openEventDrawer, openTaskDrawer } = useUIStore();
-  const userTimezone = useUserTimezone();
-  const { data: categories = [] } = useCategories();
-  const toggleTask = useToggleTask();
+  const currentDate = useCalendarStore((s) => s.currentDate);
+  const setDate = useCalendarStore((s) => s.setDate);
+  const openEventDrawer = useUIStore((s) => s.openEventDrawer);
+  const timezone = useUserTimezone();
+  const categories = useCategoryMap();
+  const { openTask, toggleTask } = useTaskActions();
+  const today = useToday();
 
-  // Track how many extra days have been loaded via infinite scroll
-  const [extraDaysForward, setExtraDaysForward] = useState(0);
+  // How far scrolling has loaded, starting over when another date is chosen
+  const [loaded, setLoaded] = useState({ from: currentDate, daysForward: DAYS_FORWARD });
+  if (loaded.from !== currentDate) setLoaded({ from: currentDate, daysForward: DAYS_FORWARD });
+  const { daysForward } = loaded;
 
-  // Compute date range for the API query
-  const rangeStart = useMemo(() => subDays(currentDate, INITIAL_DAYS_BACK), [currentDate]);
-  const rangeEnd = useMemo(
-    () => addDays(currentDate, INITIAL_DAYS_FORWARD + extraDaysForward),
-    [currentDate, extraDaysForward],
-  );
-
-  const fetchStart = rangeStart.toISOString();
-  const fetchEnd = rangeEnd.toISOString();
-  const { data: events = [], isLoading } = useEvents(fetchStart, fetchEnd);
-  const { tasksByDate } = useTasksByDate({
-    dueStart: fetchStart,
-    dueEnd: fetchEnd,
-    status: ['todo', 'in_progress'],
-  });
-
-  // Build category lookup map
-  const categoryMap = useMemo(() => {
-    const map = new Map<string, CalendarCategory>();
-    for (const cat of categories) {
-      map.set(cat.id, cat);
-    }
-    return map;
-  }, [categories]);
-
-  // Build a list of all days in the range
   const days = useMemo(
-    () => eachDayOfInterval({ start: rangeStart, end: subDays(rangeEnd, 1) }),
-    [rangeStart, rangeEnd],
+    () =>
+      eachDayOfInterval({
+        start: subDays(currentDate, DAYS_BACK),
+        end: addDays(currentDate, daysForward),
+      }),
+    [currentDate, daysForward],
   );
+  const lastDay = days[days.length - 1];
 
-  // Group events by date (in user timezone)
-  const eventsByDate = useMemo(() => {
-    const map = new Map<string, Event[]>();
-    for (const event of events) {
-      const dateStr = event.instanceDate ?? event.startAt;
-      const zonedDate = toZonedTime(parseISO(dateStr), userTimezone);
-      const dateKey = format(zonedDate, 'yyyy-MM-dd');
-      const existing = map.get(dateKey) ?? [];
-      existing.push(event);
-      map.set(dateKey, existing);
-    }
-    // Sort events within each day by start time (timezone-aware)
-    for (const [key, dayEvents] of map) {
-      dayEvents.sort((a, b) => {
-        // All-day events first
-        if (a.isAllDay && !b.isAllDay) return -1;
-        if (!a.isAllDay && b.isAllDay) return 1;
-        return (
-          toZonedTime(parseISO(a.startAt), userTimezone).getTime() -
-          toZonedTime(parseISO(b.startAt), userTimezone).getTime()
-        );
-      });
-      map.set(key, dayEvents);
-    }
-    return map;
-  }, [events, userTimezone]);
+  const range = dayRange(days[0], lastDay, timezone);
+  const { eventsByDate, isLoading, isLoadingError, isPlaceholderData, refetch } = useEventsByDate(
+    range.start,
+    range.end,
+  );
+  const { tasksByDate } = useTasksByDate(calendarTaskFilter(range));
 
-  // Prepare row data: each row is one day
-  const today = useMemo(() => toZonedTime(new Date(), userTimezone), [userTimezone]);
-
+  // Each row is one day
   const rows = useMemo(
     () =>
-      days.map((day) => {
-        const dateKey = format(day, 'yyyy-MM-dd');
-        const dayEvents = eventsByDate.get(dateKey) ?? [];
-        const dayTasks = tasksByDate.get(dateKey) ?? [];
-        return { date: day, dateKey, events: dayEvents, tasks: dayTasks };
+      days.map((date) => {
+        const key = dateKey(date);
+        return {
+          date,
+          key,
+          events: eventsByDate.get(key) ?? NO_EVENTS,
+          tasks: tasksByDate.get(key) ?? NO_TASKS,
+        };
       }),
     [days, eventsByDate, tasksByDate],
   );
@@ -107,6 +80,7 @@ export function AgendaView() {
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parentRef.current,
+    getItemKey: (index) => rows[index].key,
     estimateSize: (index) => {
       const row = rows[index];
       const itemCount = row.events.length + row.tasks.length;
@@ -116,71 +90,34 @@ export function AgendaView() {
     overscan: 5,
   });
 
-  // Scroll to today on initial mount
-  const hasScrolledToToday = useRef(false);
+  // Bring the chosen date to the top — right away, and again once its events have
+  // arrived and changed the height of the days above it.
+  const settledDate = useRef<Date | null>(null);
   useEffect(() => {
-    if (hasScrolledToToday.current || rows.length === 0) return;
-    const todayIndex = rows.findIndex((row) => isSameDay(row.date, today));
-    if (todayIndex >= 0) {
-      virtualizer.scrollToIndex(todayIndex, { align: 'start' });
-      hasScrolledToToday.current = true;
-    }
-  }, [rows, today, virtualizer]);
+    if (isLoading || settledDate.current === currentDate) return;
+    virtualizer.scrollToIndex(DAYS_BACK, { align: 'start' });
+    if (!isPlaceholderData) settledDate.current = currentDate;
+  }, [currentDate, isLoading, isPlaceholderData, virtualizer]);
 
-  // Re-scroll when currentDate changes (from nav controls)
-  const prevDate = useRef(currentDate);
-  useEffect(() => {
-    if (prevDate.current === currentDate) return;
-    prevDate.current = currentDate;
-    const targetIndex = rows.findIndex((row) => isSameDay(row.date, currentDate));
-    if (targetIndex >= 0) {
-      virtualizer.scrollToIndex(targetIndex, { align: 'start' });
-    }
-  }, [currentDate, rows, virtualizer]);
-
-  // Infinite scroll: load more days when scrolling near the bottom
-  const handleScroll = useCallback(() => {
+  // Infinite scroll: load more days when scrolling near the bottom, one batch at a time
+  const handleScroll = () => {
     const el = parentRef.current;
-    if (!el) return;
-    const { scrollTop, scrollHeight, clientHeight } = el;
-    if (scrollHeight - scrollTop - clientHeight < 400) {
-      setExtraDaysForward((prev) => prev + LOAD_MORE_DAYS);
-    }
-  }, []);
-
-  const handleEventClick = useCallback(
-    (event: Event) => {
-      openEventDrawer({
-        eventId: event.recurringEventId ?? event.id,
-        instanceDate: event.isRecurringInstance ? (event.instanceDate ?? event.startAt) : undefined,
+    if (!el || isPlaceholderData || daysForward >= MAX_DAYS_FORWARD) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 400) {
+      setLoaded({
+        from: currentDate,
+        daysForward: Math.min(daysForward + LOAD_MORE_DAYS, MAX_DAYS_FORWARD),
       });
-    },
+    }
+  };
+
+  const openEvent = useCallback(
+    (event: Event) => openEventDrawer({ eventId: event.id, instanceDate: event.instanceDate }),
     [openEventDrawer],
   );
 
-  const handleTaskClick = useCallback(
-    (task: Task) => {
-      openTaskDrawer({ taskId: task.id, instanceDate: task.instanceDate });
-    },
-    [openTaskDrawer],
-  );
-
-  const handleTaskToggle = useCallback(
-    (task: Task) => {
-      // Only one-off tasks toggle from the agenda; a recurring occurrence's
-      // checkbox must not mark the whole series done.
-      if (!task.rrule && !task.recurringTaskId && !task.isRecurringInstance) {
-        toggleTask.mutate(task.id);
-      }
-    },
-    [toggleTask],
-  );
-
-  if (isLoading) {
-    return <AgendaViewSkeleton />;
-  }
-
-  const virtualItems = virtualizer.getVirtualItems();
+  if (isLoading) return <AgendaViewSkeleton />;
+  if (isLoadingError) return <CalendarLoadError onRetry={refetch} />;
 
   return (
     <div
@@ -190,12 +127,16 @@ export function AgendaView() {
       role="list"
       aria-label="Agenda view"
     >
-      <div className="relative w-full" style={{ height: `${virtualizer.getTotalSize()}px` }}>
-        {virtualItems.map((virtualRow) => {
+      <div
+        className="relative w-full"
+        style={{ height: `${virtualizer.getTotalSize()}px` }}
+        role="presentation"
+      >
+        {virtualizer.getVirtualItems().map((virtualRow) => {
           const row = rows[virtualRow.index];
           return (
             <div
-              key={row.dateKey}
+              key={row.key}
               data-index={virtualRow.index}
               ref={virtualizer.measureElement}
               className="absolute left-0 top-0 w-full"
@@ -206,16 +147,24 @@ export function AgendaView() {
                 date={row.date}
                 events={row.events}
                 tasks={row.tasks}
-                categoryMap={categoryMap}
+                categoryMap={categories}
                 isToday={isSameDay(row.date, today)}
-                onEventClick={handleEventClick}
-                onTaskClick={handleTaskClick}
-                onTaskToggle={handleTaskToggle}
+                isLoading={isPlaceholderData}
+                onEventClick={openEvent}
+                onTaskClick={openTask}
+                onTaskToggle={toggleTask}
               />
             </div>
           );
         })}
       </div>
+      {daysForward >= MAX_DAYS_FORWARD && (
+        <div className="flex justify-center p-4" role="listitem">
+          <Button variant="outline" onClick={() => setDate(lastDay)}>
+            Continue from {format(lastDay, 'MMMM d, yyyy')}
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

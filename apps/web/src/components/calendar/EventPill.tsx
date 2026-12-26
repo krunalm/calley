@@ -1,114 +1,87 @@
 import { useDraggable } from '@dnd-kit/core';
-import { parseISO } from 'date-fns';
-import { formatInTimeZone } from 'date-fns-tz';
+import { differenceInCalendarDays, format } from 'date-fns';
 import { Repeat } from 'lucide-react';
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useState } from 'react';
 
 import { EventDetailPopover } from '@/components/events/EventDetailPopover';
+import { PopoverTrigger } from '@/components/ui/Popover';
+import { useDisplayPreferences } from '@/hooks/use-display-preferences';
+import { useEventElement } from '@/hooks/use-event-element';
 import { useUserTimezone } from '@/hooks/use-user-timezone';
-import { registerEventElement, unregisterEventElement } from '@/lib/keyboard-utils';
+import { eventTimeLabel, toCalendarDate } from '@/lib/calendar-dates';
+import { pointerListeners } from '@/lib/calendar-dnd';
+import { isOptimistic, isSeries, occurrenceKey } from '@/lib/occurrence';
 import { cn } from '@/lib/utils';
 
+import type { DragItem } from '@/lib/calendar-dnd';
 import type { Event } from '@calley/shared';
 
 interface EventPillProps {
   event: Event;
+  /** The day this pill is shown on; an event over several days has one on each. */
+  day: Date;
   categoryColor?: string;
-  onClick?: (event: Event) => void;
-  /** When true, clicking opens the EventDetailPopover instead of calling onClick */
-  showPopover?: boolean;
-  /** Enable drag-and-drop for this pill */
-  draggable?: boolean;
 }
 
-export const EventPill = memo(function EventPill({
-  event,
-  categoryColor,
-  onClick,
-  showPopover = true,
-  draggable = true,
-}: EventPillProps) {
-  const userTimezone = useUserTimezone();
+/** An event on one line, for the month view and the all-day row. */
+export const EventPill = memo(function EventPill({ event, day, categoryColor }: EventPillProps) {
+  const timezone = useUserTimezone();
+  const { timeFormat } = useDisplayPreferences();
   const [popoverOpen, setPopoverOpen] = useState(false);
-  const color = event.color ?? categoryColor ?? 'var(--primary)';
-  const isRecurring = !!event.rrule || !!event.recurringEventId || event.isRecurringInstance;
 
-  const dragId = `pill-move-${event.id}-${event.instanceDate ?? ''}`;
-  const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
-    id: dragId,
-    data: { type: 'event-move', event },
-    disabled: !draggable,
+  const color = event.color ?? categoryColor ?? 'var(--primary)';
+  const isPending = isOptimistic(event);
+
+  const { listeners, setNodeRef, isDragging } = useDraggable({
+    id: `pill:${occurrenceKey(event)}@${day.getTime()}`,
+    data: { type: 'event-move', event, day } satisfies DragItem,
+    disabled: isPending,
   });
 
-  const timeLabel = event.isAllDay
-    ? 'All day'
-    : formatInTimeZone(parseISO(event.startAt), userTimezone, 'h:mm a');
+  const start = toCalendarDate(event.startAt, timezone);
+  const startsToday = differenceInCalendarDays(day, start) === 0;
+  const timeLabel = eventTimeLabel(event, timezone, timeFormat, day);
 
-  // Register this element in the event WeakMap so the centralized
-  // Shift+Enter handler in useKeyboardShortcuts can look up the event.
-  const buttonRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    const el = buttonRef.current;
-    if (el) {
-      registerEventElement(el, event);
-      return () => unregisterEventElement(el);
-    }
-  }, [event]);
-
-  const handleClick = useCallback(() => {
-    if (isDragging) return;
-    if (showPopover) {
-      setPopoverOpen(true);
-    } else {
-      onClick?.(event);
-    }
-  }, [event, onClick, showPopover, isDragging]);
-
-  const pill = (
-    <div
-      ref={setNodeRef}
-      className={cn(
-        'group flex w-full cursor-grab items-center gap-1 truncate rounded-[var(--radius-sm)] px-1.5 py-0.5 text-left text-[11px] leading-tight transition-opacity hover:opacity-80',
-        isDragging && 'opacity-50',
-      )}
-      style={{
-        backgroundColor: `color-mix(in srgb, ${color} 12%, transparent)`,
-        borderLeft: `3px solid ${color}`,
-      }}
-      aria-label={`${event.title}, ${timeLabel}`}
-      {...attributes}
-      {...listeners}
-    >
-      <button
-        ref={buttonRef}
-        type="button"
-        className="flex min-w-0 flex-1 items-center gap-1 text-left"
-        onClick={handleClick}
-        tabIndex={0}
-        data-event-id={event.id}
-        aria-label={`${event.title}, ${timeLabel}. Shift+Enter to move with keyboard.`}
-      >
-        {!event.isAllDay && (
-          <span className="hidden shrink-0 font-mono text-[10px] sm:inline text-[var(--muted-foreground)]">
-            {formatInTimeZone(parseISO(event.startAt), userTimezone, 'h:mm')}
-          </span>
-        )}
-        <span className="truncate font-medium">{event.title}</span>
-      </button>
-      {isRecurring && (
-        <Repeat
-          className="ml-auto h-2.5 w-2.5 shrink-0 text-[var(--muted-foreground)]"
-          aria-label="Recurring"
-        />
-      )}
-    </div>
-  );
-
-  if (!showPopover) return pill;
+  const buttonRef = useEventElement(event);
 
   return (
     <EventDetailPopover event={event} open={popoverOpen} onOpenChange={setPopoverOpen}>
-      {pill}
+      <div
+        ref={setNodeRef}
+        className={cn(
+          'group flex w-full cursor-grab items-center gap-1 rounded-[var(--radius-sm)] px-1.5 text-left text-[11px] leading-tight transition-opacity hover:opacity-80',
+          (isDragging || isPending) && 'opacity-50',
+        )}
+        style={{
+          backgroundColor: `color-mix(in srgb, ${color} 12%, transparent)`,
+          borderLeft: `3px solid ${color}`,
+        }}
+        {...pointerListeners(listeners)}
+      >
+        <PopoverTrigger asChild>
+          <button
+            ref={buttonRef}
+            type="button"
+            className="flex min-w-0 flex-1 items-center gap-1 rounded-[var(--radius-sm)] py-0.5 text-left"
+            disabled={isPending}
+            data-event-id={event.id}
+            aria-label={`${event.title}, ${timeLabel}. Shift+Enter to move with keyboard.`}
+          >
+            {!event.isAllDay && startsToday && (
+              <span className="hidden shrink-0 font-mono text-[10px] text-[var(--muted-foreground)] sm:inline">
+                {format(start, timeFormat === '24h' ? 'HH:mm' : 'h:mm')}
+              </span>
+            )}
+            <span className="truncate font-medium">{event.title}</span>
+          </button>
+        </PopoverTrigger>
+        {isSeries(event) && (
+          <Repeat
+            className="ml-auto h-2.5 w-2.5 shrink-0 text-[var(--muted-foreground)]"
+            aria-label="Recurring"
+          />
+        )}
+      </div>
     </EventDetailPopover>
   );
 });

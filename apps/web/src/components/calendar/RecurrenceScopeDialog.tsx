@@ -17,32 +17,46 @@ interface RecurrenceScopeDialogProps {
   onClose: () => void;
   onConfirm: (scope: EditScope) => void;
   action: 'edit' | 'delete';
+  /** What is being changed; tasks and events share this dialog. */
+  item?: 'event' | 'task';
+  /** False for a change that has no meaning for a single occurrence, like the rule itself. */
+  allowInstance?: boolean;
 }
 
-const SCOPE_OPTIONS: { value: EditScope; label: string; description: string }[] = [
-  {
-    value: 'instance',
-    label: 'This event',
-    description: 'Only this occurrence will be affected',
-  },
-  {
-    value: 'following',
-    label: 'This and following events',
-    description: 'This and all future occurrences will be affected',
-  },
-  {
-    value: 'all',
-    label: 'All events',
-    description: 'Every occurrence in the series will be affected',
-  },
-];
+const SCOPE_OPTIONS: { value: EditScope; label: (item: string) => string; description: string }[] =
+  [
+    {
+      value: 'instance',
+      label: (item) => `This ${item}`,
+      description: 'Only this occurrence will be affected',
+    },
+    {
+      value: 'following',
+      label: (item) => `This and following ${item}s`,
+      description: 'This and all future occurrences will be affected',
+    },
+    {
+      value: 'all',
+      label: (item) => `All ${item}s`,
+      description: 'Every occurrence in the series will be affected',
+    },
+  ];
 
 /**
  * Inner content that mounts fresh each time the dialog opens,
- * ensuring selected scope always resets to 'instance'.
+ * ensuring selected scope always resets to the narrowest one.
  */
-function ScopeDialogBody({ onClose, onConfirm, action }: Omit<RecurrenceScopeDialogProps, 'open'>) {
-  const [selected, setSelected] = useState<EditScope>('instance');
+function ScopeDialogBody({
+  onClose,
+  onConfirm,
+  action,
+  item = 'event',
+  allowInstance = true,
+}: Omit<RecurrenceScopeDialogProps, 'open'>) {
+  const options = allowInstance
+    ? SCOPE_OPTIONS
+    : SCOPE_OPTIONS.filter((option) => option.value !== 'instance');
+  const [selected, setSelected] = useState<EditScope>(options[0].value);
 
   const handleConfirm = () => {
     onConfirm(selected);
@@ -53,15 +67,15 @@ function ScopeDialogBody({ onClose, onConfirm, action }: Omit<RecurrenceScopeDia
     <DialogContent className="sm:max-w-md">
       <DialogHeader>
         <DialogTitle>
-          {action === 'edit' ? 'Edit recurring event' : 'Delete recurring event'}
+          {action === 'edit' ? 'Edit' : 'Delete'} recurring {item}
         </DialogTitle>
         <DialogDescription>
-          This is a recurring event. Which events do you want to {action}?
+          This is a recurring {item}. Which {item}s do you want to {action}?
         </DialogDescription>
       </DialogHeader>
 
       <div className="space-y-2 py-2">
-        {SCOPE_OPTIONS.map((option) => (
+        {options.map((option) => (
           <label
             key={option.value}
             className="flex cursor-pointer items-start gap-3 rounded-[var(--radius)] border border-[var(--border)] p-3 transition-colors hover:bg-[var(--accent-ui)] has-[:checked]:border-[var(--primary)] has-[:checked]:bg-[color-mix(in_srgb,var(--primary)_5%,transparent)]"
@@ -75,7 +89,7 @@ function ScopeDialogBody({ onClose, onConfirm, action }: Omit<RecurrenceScopeDia
               className="mt-0.5 accent-[var(--primary)]"
             />
             <div>
-              <div className="text-sm font-medium">{option.label}</div>
+              <div className="text-sm font-medium">{option.label(item)}</div>
               <div className="text-xs text-[var(--muted-foreground)]">{option.description}</div>
             </div>
           </label>
@@ -94,15 +108,10 @@ function ScopeDialogBody({ onClose, onConfirm, action }: Omit<RecurrenceScopeDia
   );
 }
 
-export function RecurrenceScopeDialog({
-  open,
-  onClose,
-  onConfirm,
-  action,
-}: RecurrenceScopeDialogProps) {
+export function RecurrenceScopeDialog({ open, onClose, ...body }: RecurrenceScopeDialogProps) {
   return (
     <Dialog open={open} onOpenChange={(isOpen) => !isOpen && onClose()}>
-      {open && <ScopeDialogBody onClose={onClose} onConfirm={onConfirm} action={action} />}
+      {open && <ScopeDialogBody onClose={onClose} {...body} />}
     </Dialog>
   );
 }

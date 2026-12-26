@@ -4,6 +4,7 @@ import { ChevronDown, ChevronRight } from 'lucide-react';
 import { memo, useMemo, useState } from 'react';
 
 import { taskCheckOffVariants } from '@/lib/motion';
+import { isOptimistic } from '@/lib/occurrence';
 
 import { SortableTaskItem } from './SortableTaskItem';
 import { TaskItem } from './TaskItem';
@@ -15,8 +16,8 @@ interface TaskGroupProps {
   tasks: Task[];
   defaultExpanded?: boolean;
   variant?: 'default' | 'overdue' | 'completed';
-  /** Enable sortable drag-to-reorder within this group */
-  sortable?: boolean;
+  /** Enables reordering within this group, by dragging or with the arrow keys */
+  onMove?: (task: Task, step: -1 | 1) => void;
   /** Multi-select mode props */
   isSelecting?: boolean;
   selectedIds?: Set<string>;
@@ -28,7 +29,7 @@ export const TaskGroup = memo(function TaskGroup({
   tasks,
   defaultExpanded = true,
   variant = 'default',
-  sortable = false,
+  onMove,
   isSelecting,
   selectedIds,
   onToggleSelect,
@@ -36,6 +37,7 @@ export const TaskGroup = memo(function TaskGroup({
   const [expanded, setExpanded] = useState(defaultExpanded);
   const prefersReducedMotion = useReducedMotion();
 
+  const isSortable = !!onMove && !isSelecting;
   const taskIds = useMemo(() => tasks.map((t) => t.id), [tasks]);
 
   if (tasks.length === 0) return null;
@@ -70,49 +72,38 @@ export const TaskGroup = memo(function TaskGroup({
       {/* Task List */}
       {expanded && (
         <div role="list" className="mt-0.5">
-          {sortable && !isSelecting ? (
-            <SortableContext items={taskIds} strategy={verticalListSortingStrategy}>
-              <AnimatePresence initial={false}>
-                {tasks.map((task) => (
-                  <motion.div
-                    key={task.id}
-                    variants={prefersReducedMotion ? undefined : taskCheckOffVariants}
-                    initial={prefersReducedMotion ? false : 'initial'}
-                    animate="animate"
-                    exit={prefersReducedMotion ? undefined : 'exit'}
-                    layout={!prefersReducedMotion}
-                  >
-                    <SortableTaskItem
-                      task={task}
-                      isSelecting={isSelecting}
-                      isSelected={selectedIds?.has(task.id)}
-                      onToggleSelect={onToggleSelect}
-                    />
-                  </motion.div>
-                ))}
-              </AnimatePresence>
-            </SortableContext>
-          ) : (
+          <SortableContext
+            items={taskIds}
+            strategy={verticalListSortingStrategy}
+            disabled={!isSortable}
+          >
             <AnimatePresence initial={false}>
-              {tasks.map((task) => (
+              {tasks.map((task, index) => (
                 <motion.div
                   key={task.id}
+                  role="listitem"
+                  data-task-id={task.id}
+                  data-optimistic={isOptimistic(task)}
                   variants={prefersReducedMotion ? undefined : taskCheckOffVariants}
                   initial={prefersReducedMotion ? false : 'initial'}
                   animate="animate"
                   exit={prefersReducedMotion ? undefined : 'exit'}
                   layout={!prefersReducedMotion}
                 >
-                  <TaskItem
-                    task={task}
-                    isSelecting={isSelecting}
-                    isSelected={selectedIds?.has(task.id)}
-                    onToggleSelect={onToggleSelect}
-                  />
+                  {isSortable ? (
+                    <SortableTaskItem task={task} index={index} onMove={onMove} />
+                  ) : (
+                    <TaskItem
+                      task={task}
+                      isSelecting={isSelecting}
+                      isSelected={selectedIds?.has(task.id)}
+                      onToggleSelect={onToggleSelect}
+                    />
+                  )}
                 </motion.div>
               ))}
             </AnimatePresence>
-          )}
+          </SortableContext>
         </div>
       )}
     </div>

@@ -38,6 +38,7 @@ function makeEvent(overrides: Partial<Event> = {}): Event {
     color: null,
     visibility: 'private',
     rrule: null,
+    timezone: null,
     exDates: [],
     recurringEventId: null,
     originalDate: null,

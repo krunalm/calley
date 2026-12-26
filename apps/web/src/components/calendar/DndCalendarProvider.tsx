@@ -1,294 +1,216 @@
 import {
   DndContext,
   DragOverlay,
-  KeyboardSensor,
   MouseSensor,
   TouchSensor,
+  useDndMonitor,
   useSensor,
   useSensors,
 } from '@dnd-kit/core';
 import { restrictToWindowEdges } from '@dnd-kit/modifiers';
-import {
-  addMinutes,
-  differenceInMinutes,
-  getDate,
-  getMonth,
-  getYear,
-  parseISO,
-  set,
-} from 'date-fns';
-import { fromZonedTime, toZonedTime } from 'date-fns-tz';
-import { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { format } from 'date-fns';
+import { useCallback, useEffect, useState } from 'react';
 
 import { RecurrenceScopeDialog } from '@/components/calendar/RecurrenceScopeDialog';
+import { useDisplayPreferences } from '@/hooks/use-display-preferences';
 import { useUpdateEvent } from '@/hooks/use-event-mutations';
 import { useKeyboardDnd } from '@/hooks/use-keyboard-dnd';
 import { useUpdateTask } from '@/hooks/use-task-mutations';
 import { useUserTimezone } from '@/hooks/use-user-timezone';
+import {
+  dueOnDay,
+  moveEvent,
+  resizeEvent,
+  timePattern,
+  toCalendarDate,
+} from '@/lib/calendar-dates';
+import { calendarCollision, getDragShift, getDropTarget } from '@/lib/calendar-dnd';
 import { registerEventPickUp } from '@/lib/keyboard-utils';
+import { isSeries } from '@/lib/occurrence';
 
+import type { CalendarShift } from '@/lib/calendar-dates';
+import type { DragItem } from '@/lib/calendar-dnd';
 import type { EditScope, Event, Task } from '@calley/shared';
-import type { DragEndEvent, DragStartEvent } from '@dnd-kit/core';
+import type { Collision, DragEndEvent, DragStartEvent } from '@dnd-kit/core';
 
-interface KeyboardDndContextValue {
-  pickUp: (event: Event) => void;
-  isMoving: boolean;
+/** A change of dates that is ready to be sent, apart from the scope for a series. */
+type DateChange =
+  | { kind: 'event'; event: Event; data: { startAt?: string; endAt?: string } }
+  | { kind: 'task'; task: Task; data: { dueAt: string } };
+
+/** What dropping `item` at the current position would change, if anything. */
+function resolveDrop(
+  item: DragItem,
+  drag: { collisions: Collision[] | null; delta: { y: number } },
+  timezone: string,
+): DateChange | null {
+  const target = getDropTarget(drag.collisions);
+  if (!target) return null;
+
+  if ('task' in item) {
+    const { task } = item;
+    const dueAt = dueOnDay(target.date, target.minutes, task.dueAt, timezone);
+    return dueAt === task.dueAt ? null : { kind: 'task', task, data: { dueAt } };
+  }
+
+  const { event } = item;
+  const shift = getDragShift(item, target, drag.delta.y);
+  if (shift.days === 0 && shift.minutes === 0) return null;
+  if (item.type === 'event-resize') {
+    return { kind: 'event', event, data: { endAt: resizeEvent(event, shift, timezone) } };
+  }
+  return { kind: 'event', event, data: moveEvent(event, shift, timezone) };
 }
-
-const KeyboardDndContext = createContext<KeyboardDndContextValue>({
-  pickUp: () => {},
-  isMoving: false,
-});
 
 /**
- * Access the keyboard-based DnD context to allow event pills/blocks
- * to be picked up via Enter/Space keypress.
+ * Lets events be moved and resized on the calendar, and tasks be dragged from the task
+ * panel onto it. Wraps both, since a drag cannot leave the context it started in.
  */
-export function useKeyboardDndContext() {
-  return useContext(KeyboardDndContext);
-}
+export function DndCalendarProvider({ children }: { children: React.ReactNode }) {
+  const timezone = useUserTimezone();
+  const { timeFormat } = useDisplayPreferences();
+  const { mutate: updateEvent } = useUpdateEvent();
+  const { mutate: updateTask } = useUpdateTask();
 
-interface DndCalendarProviderProps {
-  children: React.ReactNode;
-}
+  const [activeItem, setActiveItem] = useState<DragItem | null>(null);
+  const [pendingChange, setPendingChange] = useState<DateChange | null>(null);
 
-/**
- * Wraps the calendar area in a DndContext for event drag & drop
- * AND task-to-calendar drag & drop.
- * Handles move (time-based and date-based) operations.
- */
-export function DndCalendarProvider({ children }: DndCalendarProviderProps) {
-  const userTimezone = useUserTimezone();
-  const updateEvent = useUpdateEvent();
-  const updateTask = useUpdateTask();
-  const keyboardDnd = useKeyboardDnd();
+  // Activation constraints tell clicks from drags
+  const sensors = useSensors(
+    useSensor(MouseSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 200, tolerance: 5 } }),
+  );
 
-  // Register the keyboard DnD pickUp function globally so the central
-  // useKeyboardShortcuts hook can trigger it on Shift+Enter.
-  useEffect(() => {
-    return registerEventPickUp(keyboardDnd.pickUp);
-  }, [keyboardDnd.pickUp]);
-
-  const [activeEvent, setActiveEvent] = useState<Event | null>(null);
-  const [activeTask, setActiveTask] = useState<Task | null>(null);
-  const [pendingDrop, setPendingDrop] = useState<
-    | { kind: 'event'; event: Event; newStartAt: string; newEndAt: string }
-    | { kind: 'task'; task: Task; newDueAt: string }
-    | null
-  >(null);
-  const [scopeDialogOpen, setScopeDialogOpen] = useState(false);
-
-  // Configure sensors with activation constraints to differentiate clicks from drags
-  const mouseSensor = useSensor(MouseSensor, {
-    activationConstraint: { distance: 5 },
-  });
-  const touchSensor = useSensor(TouchSensor, {
-    activationConstraint: { delay: 200, tolerance: 5 },
-  });
-  const keyboardSensor = useSensor(KeyboardSensor);
-  const sensors = useSensors(mouseSensor, touchSensor, keyboardSensor);
-
-  const handleDragStart = useCallback((event: DragStartEvent) => {
-    const data = event.active.data.current as
-      { event?: Event; task?: Task; type: string } | undefined;
-    if (data?.type === 'task-to-calendar' && data.task) {
-      setActiveTask(data.task);
-    } else if (data?.event) {
-      setActiveEvent(data.event);
-    }
-  }, []);
-
-  const handleDragEnd = useCallback(
-    (event: DragEndEvent) => {
-      setActiveEvent(null);
-      setActiveTask(null);
-
-      const activeData = event.active.data.current as
-        { event?: Event; task?: Task; type: string } | undefined;
-      const overData = event.over?.data.current as
-        { date: Date; hour?: number; minutes?: number; type: 'time-slot' | 'day-cell' } | undefined;
-
-      if (!activeData || !overData) return;
-
-      // ─── Task-to-calendar drop ──────────────────────────────────
-      if (activeData.type === 'task-to-calendar' && activeData.task) {
-        const task = activeData.task;
-        let newDueAt: Date;
-
-        if (overData.type === 'time-slot') {
-          // Drop on a time slot: set due date + time
-          const dropTime = new Date(overData.date);
-          dropTime.setHours(overData.hour ?? 0, overData.minutes ?? 0, 0, 0);
-          newDueAt = fromZonedTime(dropTime, userTimezone);
-        } else if (overData.type === 'day-cell') {
-          // Drop on a day cell (month view): set due date at noon
-          const dropDate = overData.date;
-          const noonZoned = set(dropDate, { hours: 12, minutes: 0, seconds: 0 });
-          newDueAt = fromZonedTime(noonZoned, userTimezone);
-        } else {
-          return;
-        }
-
-        const newDueAtStr = newDueAt.toISOString();
-
-        // Don't update if same
-        if (newDueAtStr === task.dueAt) return;
-
-        const isRecurringTask =
-          !!task.rrule || !!task.recurringTaskId || !!task.isRecurringInstance;
-
-        if (isRecurringTask) {
-          setPendingDrop({ kind: 'task', task, newDueAt: newDueAtStr });
-          setScopeDialogOpen(true);
-        } else {
-          updateTask.mutate({
-            taskId: task.id,
-            data: { dueAt: newDueAtStr },
-          });
-        }
-
-        return;
-      }
-
-      // ─── Event drag (existing logic) ────────────────────────────
-      if (!activeData.event) return;
-
-      const draggedEvent = activeData.event;
-      const eventStart = parseISO(draggedEvent.startAt);
-      const eventEnd = parseISO(draggedEvent.endAt);
-      const durationMinutes = differenceInMinutes(eventEnd, eventStart);
-
-      let newStart: Date;
-      let newEnd: Date;
-
-      if (activeData.type === 'event-resize' && overData.type === 'time-slot') {
-        // Resize: keep start, change end
-        newStart = eventStart;
-        const dropTime = new Date(overData.date);
-        dropTime.setHours(overData.hour ?? 0, overData.minutes ?? 0, 0, 0);
-        newEnd = fromZonedTime(dropTime, userTimezone);
-        // Ensure minimum 15-minute duration
-        if (differenceInMinutes(newEnd, newStart) < 15) {
-          newEnd = addMinutes(newStart, 15);
-        }
-      } else if (overData.type === 'time-slot') {
-        // Move to a time slot: preserve duration
-        const dropTime = new Date(overData.date);
-        dropTime.setHours(overData.hour ?? 0, overData.minutes ?? 0, 0, 0);
-        newStart = fromZonedTime(dropTime, userTimezone);
-        newEnd = addMinutes(newStart, durationMinutes);
-      } else if (overData.type === 'day-cell') {
-        // Move to a day cell (month view): change date, keep time (timezone-aware)
-        const dropDate = overData.date;
-        const zonedStart = toZonedTime(eventStart, userTimezone);
-        const updatedZoned = set(zonedStart, {
-          year: getYear(dropDate),
-          month: getMonth(dropDate),
-          date: getDate(dropDate),
+  const save = useCallback(
+    (change: DateChange, scope?: EditScope) => {
+      if (change.kind === 'event') {
+        const { event, data } = change;
+        updateEvent({
+          eventId: event.id,
+          data,
+          ...(scope && { scope, instanceDate: event.instanceDate ?? event.startAt }),
         });
-        newStart = fromZonedTime(updatedZoned, userTimezone);
-        newEnd = addMinutes(newStart, durationMinutes);
       } else {
-        return;
-      }
-
-      const newStartAt = newStart.toISOString();
-      const newEndAt = newEnd.toISOString();
-
-      // If same position, no-op
-      if (newStartAt === draggedEvent.startAt && newEndAt === draggedEvent.endAt) return;
-
-      const isRecurring =
-        !!draggedEvent.rrule || !!draggedEvent.recurringEventId || draggedEvent.isRecurringInstance;
-
-      if (isRecurring) {
-        setPendingDrop({ kind: 'event', event: draggedEvent, newStartAt, newEndAt });
-        setScopeDialogOpen(true);
-      } else {
-        updateEvent.mutate({
-          eventId: draggedEvent.id,
-          data: { startAt: newStartAt, endAt: newEndAt },
+        const { task, data } = change;
+        updateTask({
+          taskId: task.id,
+          data,
+          ...(scope && { scope, instanceDate: task.instanceDate ?? task.dueAt ?? undefined }),
         });
       }
     },
-    [userTimezone, updateEvent, updateTask],
+    [updateEvent, updateTask],
   );
 
-  const handleScopeConfirm = useCallback(
-    (scope: EditScope) => {
-      if (!pendingDrop) return;
-
-      if (pendingDrop.kind === 'event') {
-        const { event: evt, newStartAt, newEndAt } = pendingDrop;
-        updateEvent.mutate({
-          eventId: evt.recurringEventId ?? evt.id,
-          data: { startAt: newStartAt, endAt: newEndAt },
-          scope,
-          instanceDate: evt.instanceDate ?? evt.startAt,
-        });
-      } else {
-        const { task, newDueAt } = pendingDrop;
-        updateTask.mutate({
-          taskId: task.recurringTaskId ?? task.id,
-          data: { dueAt: newDueAt },
-          scope,
-          instanceDate: task.instanceDate ?? task.dueAt ?? undefined,
-        });
-      }
-
-      setPendingDrop(null);
-      setScopeDialogOpen(false);
+  /** Save a change right away, or ask first which occurrences it is meant for. */
+  const requestChange = useCallback(
+    (change: DateChange) => {
+      if (isSeries(change.kind === 'event' ? change.event : change.task)) setPendingChange(change);
+      else save(change);
     },
-    [pendingDrop, updateEvent, updateTask],
+    [save],
   );
 
-  const handleScopeCancel = useCallback(() => {
-    setPendingDrop(null);
-    setScopeDialogOpen(false);
-  }, []);
-
-  const keyboardDndValue: KeyboardDndContextValue = {
-    pickUp: keyboardDnd.pickUp,
-    isMoving: keyboardDnd.isMoving,
+  const handleDragStart = ({ active }: DragStartEvent) => {
+    setActiveItem((active.data.current as DragItem | undefined) ?? null);
   };
 
+  const handleDragEnd = (drag: DragEndEvent) => {
+    setActiveItem(null);
+    const item = drag.active.data.current as DragItem | undefined;
+    const change = item && resolveDrop(item, drag, timezone);
+    if (change) requestChange(change);
+  };
+
+  // ─── Keyboard ─────────────────────────────────────────────────────
+
+  const describeEvent = useCallback(
+    (event: Event, shift: CalendarShift) => {
+      const { startAt } = moveEvent(event, shift, timezone);
+      const pattern = event.isAllDay ? 'EEEE, MMMM d' : `EEEE, MMMM d, ${timePattern(timeFormat)}`;
+      return format(toCalendarDate(startAt, timezone), pattern);
+    },
+    [timezone, timeFormat],
+  );
+  const dropEvent = useCallback(
+    (event: Event, shift: CalendarShift) =>
+      requestChange({ kind: 'event', event, data: moveEvent(event, shift, timezone) }),
+    [requestChange, timezone],
+  );
+  const { picked, pickUp } = useKeyboardDnd({ describe: describeEvent, onDrop: dropEvent });
+
+  // Lets the global keyboard shortcuts pick up the focused event on Shift+Enter
+  useEffect(() => registerEventPickUp(pickUp), [pickUp]);
+
   return (
-    <KeyboardDndContext.Provider value={keyboardDndValue}>
+    <>
       <DndContext
         sensors={sensors}
+        collisionDetection={calendarCollision}
         onDragStart={handleDragStart}
         onDragEnd={handleDragEnd}
-        modifiers={[restrictToWindowEdges]}
+        onDragCancel={() => setActiveItem(null)}
       >
         {children}
 
-        {/* Ghost overlay during drag */}
-        <DragOverlay dropAnimation={null}>
-          {activeEvent && (
-            <div
-              className="rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs font-medium shadow-[var(--shadow-md)]"
-              style={{ opacity: 0.85, maxWidth: 200 }}
-            >
-              {activeEvent.title}
-            </div>
-          )}
-          {activeTask && (
-            <div
-              className="rounded-[var(--radius-sm)] border border-[var(--primary)] bg-[var(--surface)] px-2 py-1 text-xs font-medium shadow-[var(--shadow-md)]"
-              style={{ opacity: 0.85, maxWidth: 200 }}
-            >
-              {activeTask.title}
-            </div>
-          )}
+        {/* Only the ghost is kept inside the window: restricting the drag itself would
+            stop a tall event from being moved the full distance of the pointer. */}
+        <DragOverlay
+          dropAnimation={null}
+          modifiers={[restrictToWindowEdges]}
+          zIndex={Number.MAX_SAFE_INTEGER}
+        >
+          {activeItem && <DragGhost item={activeItem} timezone={timezone} />}
         </DragOverlay>
       </DndContext>
 
+      {picked && (
+        <div className="fixed bottom-4 left-1/2 z-[var(--z-toast)] w-max max-w-[90vw] -translate-x-1/2 rounded-[var(--radius)] border border-[var(--border-strong)] bg-[var(--surface)] px-4 py-2 text-center text-sm shadow-[var(--shadow-md)]">
+          <p className="font-medium">
+            {picked.event.title} → {describeEvent(picked.event, picked.shift)}
+          </p>
+          <p className="text-xs text-[var(--muted-foreground)]">
+            Arrow keys to move, Enter to drop, Esc to cancel
+          </p>
+        </div>
+      )}
+
       <RecurrenceScopeDialog
-        open={scopeDialogOpen}
-        onClose={handleScopeCancel}
-        onConfirm={handleScopeConfirm}
+        open={!!pendingChange}
+        onClose={() => setPendingChange(null)}
+        onConfirm={(scope) => pendingChange && save(pendingChange, scope)}
         action="edit"
+        item={pendingChange?.kind ?? 'event'}
       />
-    </KeyboardDndContext.Provider>
+    </>
+  );
+}
+
+/** Follows the pointer, showing when the item would land. */
+function DragGhost({ item, timezone }: { item: DragItem; timezone: string }) {
+  const { timeFormat } = useDisplayPreferences();
+  const [change, setChange] = useState<DateChange | null>(null);
+
+  useDndMonitor({
+    onDragMove: (drag) => setChange(resolveDrop(item, drag, timezone)),
+  });
+
+  const title = 'task' in item ? item.task.title : item.event.title;
+
+  let landing: string | null = null;
+  if (change) {
+    const { data } = change;
+    const at = 'dueAt' in data ? data.dueAt : (data.startAt ?? data.endAt);
+    const isAllDay = change.kind === 'event' && change.event.isAllDay;
+    const pattern = isAllDay ? 'EEE, MMM d' : `EEE, MMM d, ${timePattern(timeFormat)}`;
+    const until = item.type === 'event-resize' ? 'Until ' : '';
+    if (at) landing = until + format(toCalendarDate(at, timezone), pattern);
+  }
+
+  return (
+    <div className="w-max max-w-[220px] rounded-[var(--radius-sm)] border border-[var(--primary)] bg-[var(--surface)] px-2 py-1 text-xs opacity-90 shadow-[var(--shadow-md)]">
+      <div className="truncate font-medium">{title}</div>
+      {landing && <div className="numeric text-[var(--muted-foreground)]">{landing}</div>}
+    </div>
   );
 }

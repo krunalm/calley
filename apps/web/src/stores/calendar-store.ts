@@ -1,10 +1,13 @@
-import { addDays, addMonths, addWeeks, subDays, subMonths, subWeeks } from 'date-fns';
+import { addDays, addMonths, addWeeks, isSameDay, subDays, subMonths, subWeeks } from 'date-fns';
 import { toZonedTime } from 'date-fns-tz';
 import { create } from 'zustand';
 
+import { browserTimezone } from '@/lib/browser-timezone';
+import { STORAGE_KEYS } from '@/lib/device-data';
+
 export type CalendarView = 'month' | 'week' | 'day' | 'agenda';
 
-const HIDDEN_CATEGORIES_KEY = 'calley_hidden_categories';
+const HIDDEN_CATEGORIES_KEY = STORAGE_KEYS.hiddenCategories;
 
 function loadHiddenCategories(): Set<string> {
   try {
@@ -30,9 +33,7 @@ function saveHiddenCategories(ids: Set<string>) {
  * Returns "now" in the user's timezone. Uses the browser's detected timezone
  * as a default; callers can pass an explicit IANA timezone from the user profile.
  */
-export function getNowInUserTimezone(
-  tz: string = Intl.DateTimeFormat().resolvedOptions().timeZone,
-): Date {
+export function getNowInUserTimezone(tz: string = browserTimezone()): Date {
   return toZonedTime(new Date(), tz);
 }
 
@@ -45,6 +46,9 @@ const VIEW_ORDER: Record<CalendarView, number> = {
 };
 
 interface CalendarStore {
+  /** The user's profile timezone, which decides what "today" is. */
+  timezone: string;
+  /** The day being shown, as a wall-clock date in `timezone`. */
   currentDate: Date;
   view: CalendarView;
   /** Animation direction for view transitions: 1 = forward, -1 = backward */
@@ -57,6 +61,8 @@ interface CalendarStore {
   setView: (view: CalendarView) => void;
   navigate: (direction: 'prev' | 'next' | 'today') => void;
   setDate: (date: Date) => void;
+  /** Adopt the profile timezone, once known or when it is changed in settings. */
+  setTimezone: (timezone: string) => void;
   selectItem: (id: string | null) => void;
   toggleTaskPanel: () => void;
   toggleSidebar: () => void;
@@ -64,6 +70,7 @@ interface CalendarStore {
 }
 
 export const useCalendarStore = create<CalendarStore>((set, get) => ({
+  timezone: browserTimezone(),
   currentDate: getNowInUserTimezone(),
   view: 'month',
   viewDirection: 1,
@@ -82,7 +89,7 @@ export const useCalendarStore = create<CalendarStore>((set, get) => ({
     const { currentDate, view } = get();
 
     if (direction === 'today') {
-      set({ currentDate: getNowInUserTimezone() });
+      set({ currentDate: getNowInUserTimezone(get().timezone) });
       return;
     }
 
@@ -108,6 +115,13 @@ export const useCalendarStore = create<CalendarStore>((set, get) => ({
   },
 
   setDate: (date) => set({ currentDate: date }),
+  setTimezone: (timezone) => {
+    const { timezone: previous, currentDate } = get();
+    if (timezone === previous) return;
+    // Someone looking at today keeps looking at today; any other day stays put.
+    const wasToday = isSameDay(currentDate, getNowInUserTimezone(previous));
+    set({ timezone, ...(wasToday && { currentDate: getNowInUserTimezone(timezone) }) });
+  },
   selectItem: (id) => set({ selectedItemId: id }),
   toggleTaskPanel: () => set((s) => ({ isTaskPanelOpen: !s.isTaskPanelOpen })),
   toggleSidebar: () => set((s) => ({ isSidebarOpen: !s.isSidebarOpen })),

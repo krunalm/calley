@@ -1,15 +1,18 @@
 import { useDraggable } from '@dnd-kit/core';
-import { format, isPast, isToday, parseISO } from 'date-fns';
-import { toZonedTime } from 'date-fns-tz';
+import { differenceInCalendarDays, format } from 'date-fns';
 import { Repeat } from 'lucide-react';
-import { memo, useCallback, useRef } from 'react';
+import { memo } from 'react';
 
 import { Checkbox } from '@/components/ui/checkbox';
-import { useCategories } from '@/hooks/use-categories';
-import { useToggleTask } from '@/hooks/use-task-mutations';
+import { useTaskActions } from '@/hooks/use-calendar-tasks';
+import { useCategoryMap } from '@/hooks/use-categories';
+import { useToday } from '@/hooks/use-today';
 import { useUserTimezone } from '@/hooks/use-user-timezone';
-import { useUIStore } from '@/stores/ui-store';
+import { toCalendarDate } from '@/lib/calendar-dates';
+import { pointerListeners } from '@/lib/calendar-dnd';
+import { isOptimistic, isSeries } from '@/lib/occurrence';
 
+import type { DragItem } from '@/lib/calendar-dnd';
 import type { Task } from '@calley/shared';
 
 const PRIORITY_COLORS: Record<string, string> = {
@@ -24,8 +27,6 @@ interface TaskItemProps {
   isSelecting?: boolean;
   isSelected?: boolean;
   onToggleSelect?: (taskId: string) => void;
-  /** When true, enables dragging to calendar views */
-  draggableToCalendar?: boolean;
 }
 
 export const TaskItem = memo(function TaskItem({
@@ -33,68 +34,34 @@ export const TaskItem = memo(function TaskItem({
   isSelecting,
   isSelected,
   onToggleSelect,
-  draggableToCalendar = true,
 }: TaskItemProps) {
-  const toggleTask = useToggleTask();
-  const openTaskDrawer = useUIStore((s) => s.openTaskDrawer);
-  const userTimezone = useUserTimezone();
-  const { data: categories = [] } = useCategories();
+  const { openTask, toggleTask } = useTaskActions();
+  const timezone = useUserTimezone();
+  const today = useToday();
+  const category = useCategoryMap().get(task.categoryId);
 
+  const isPending = isOptimistic(task);
   const isDone = task.status === 'done';
-  const isRecurring = !!task.rrule || !!task.recurringTaskId;
 
-  const category = categories.find((c) => c.id === task.categoryId);
-  const categoryColor = category?.color ?? '#94a3b8';
-
-  // Draggable to calendar views (day-cell / time-slot drop targets)
-  const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
-    id: `task-to-calendar-${task.id}`,
-    data: { task, type: 'task-to-calendar' },
-    disabled: isSelecting || !draggableToCalendar,
+  // Can be dropped on a day of the calendar to schedule it
+  const { listeners, setNodeRef, isDragging } = useDraggable({
+    id: `schedule:${task.id}`,
+    data: { type: 'task-to-calendar', task } satisfies DragItem,
+    disabled: isSelecting || isPending,
   });
 
-  // Use a ref to prevent double-toggling within the same render cycle/event loop
-  const isInteractableRef = useRef(true);
+  const handleToggle = () => {
+    if (isSelecting) onToggleSelect?.(task.id);
+    else toggleTask(task);
+  };
+  const handleClick = () => {
+    if (isSelecting) onToggleSelect?.(task.id);
+    else openTask(task);
+  };
 
-  const handleToggle = useCallback(() => {
-    if (isSelecting && onToggleSelect) {
-      onToggleSelect(task.id);
-    } else {
-      if (!isInteractableRef.current) return;
-
-      isInteractableRef.current = false;
-      toggleTask.mutate(task.id, {
-        onSettled: () => {
-          setTimeout(() => {
-            isInteractableRef.current = true;
-          }, 100);
-        },
-      });
-    }
-  }, [isSelecting, onToggleSelect, toggleTask, task.id]);
-
-  const handleClick = useCallback(() => {
-    if (isSelecting && onToggleSelect) {
-      onToggleSelect(task.id);
-    } else {
-      openTaskDrawer({ taskId: task.id });
-    }
-  }, [isSelecting, onToggleSelect, openTaskDrawer, task.id]);
-
-  // Format due date display
-  let dueDateLabel = '';
-  let isOverdue = false;
-  if (task.dueAt) {
-    const zonedDue = toZonedTime(parseISO(task.dueAt), userTimezone);
-    if (isToday(zonedDue)) {
-      dueDateLabel = 'Today';
-    } else {
-      dueDateLabel = format(zonedDue, 'MMM d');
-    }
-    if (!isDone && isPast(zonedDue) && !isToday(zonedDue)) {
-      isOverdue = true;
-    }
-  }
+  const due = task.dueAt ? toCalendarDate(task.dueAt, timezone) : null;
+  const daysAway = due ? differenceInCalendarDays(due, today) : 0;
+  const isOverdue = !isDone && daysAway < 0;
 
   return (
     <div
@@ -102,15 +69,12 @@ export const TaskItem = memo(function TaskItem({
       className={`group flex items-start gap-2.5 rounded-[var(--radius)] px-2 py-1.5 transition-colors hover:bg-[var(--accent-ui)] ${
         isSelected ? 'bg-[var(--accent-soft)]' : ''
       } ${isDragging ? 'opacity-40' : ''}`}
-      {...(draggableToCalendar && !isSelecting ? { ...attributes, ...listeners } : {})}
-      role="listitem"
-      data-task-id={task.id}
-      data-optimistic={task.id.startsWith('optimistic-')}
+      {...pointerListeners(listeners)}
     >
       {/* Category color stripe */}
       <div
         className="mt-1 h-4 w-1 shrink-0 rounded-full"
-        style={{ backgroundColor: categoryColor }}
+        style={{ backgroundColor: category?.color ?? '#94a3b8' }}
         aria-hidden="true"
       />
 
@@ -123,6 +87,7 @@ export const TaskItem = memo(function TaskItem({
             ? `Select "${task.title}"`
             : `Mark "${task.title}" as ${isDone ? 'incomplete' : 'complete'}`
         }
+        disabled={isPending}
         className="mt-0.5 shrink-0"
       />
 
@@ -131,6 +96,7 @@ export const TaskItem = memo(function TaskItem({
         type="button"
         className="min-w-0 flex-1 text-left"
         onClick={handleClick}
+        disabled={isPending}
         aria-label={isSelecting ? `Select task: ${task.title}` : `Edit task: ${task.title}`}
       >
         <div className="flex items-center gap-1.5">
@@ -156,7 +122,7 @@ export const TaskItem = memo(function TaskItem({
           </span>
 
           {/* Recurring indicator */}
-          {isRecurring && (
+          {isSeries(task) && (
             <Repeat
               className="h-3 w-3 shrink-0 text-[var(--muted-foreground)]"
               aria-label="Recurring task"
@@ -165,7 +131,7 @@ export const TaskItem = memo(function TaskItem({
         </div>
 
         {/* Due date badge */}
-        {dueDateLabel && (
+        {due && (
           <span
             className={`tabular mt-0.5 inline-block text-xs ${
               isOverdue
@@ -173,7 +139,7 @@ export const TaskItem = memo(function TaskItem({
                 : 'text-[var(--muted-foreground)]'
             }`}
           >
-            {dueDateLabel}
+            {daysAway === 0 ? 'Today' : format(due, 'MMM d')}
           </span>
         )}
       </button>

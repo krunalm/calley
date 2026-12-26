@@ -1,6 +1,6 @@
 import { toast } from 'sonner';
 
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000';
+export const API_URL: string = import.meta.env.VITE_API_URL || 'http://localhost:4000';
 
 // Inject dns-prefetch for the API origin at runtime so it works in all environments
 try {
@@ -89,6 +89,43 @@ async function isCredentialRejection(res: Response, path: string): Promise<boole
   }
 }
 
+let isSigningOut = false;
+
+/**
+ * Announce that the session is about to be ended on purpose. The server then turns away
+ * whatever is still under way, which must not be reported as an expired session.
+ */
+export function setSigningOut(value: boolean): void {
+  isSigningOut = value;
+}
+
+// The Back button can bring back a page as it was, with the data of whoever signed out
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted && isSigningOut) window.location.reload();
+});
+
+/**
+ * Send the user to the login page because their session is gone. The reason travels in
+ * the URL, since a toast would vanish with this page.
+ */
+function handleExpiredSession(): void {
+  if (isSigningOut) return;
+  window.location.href = '/login?error=session_expired';
+}
+
+/**
+ * Check quietly whether the session still exists, and leave if it does not. For
+ * callers such as the event stream, which cannot see why the server refused them.
+ */
+export async function verifySession(): Promise<void> {
+  try {
+    const res = await fetch(`${API_URL}/auth/me`, { credentials: 'include' });
+    if (res.status === 401) handleExpiredSession();
+  } catch {
+    // Offline or unreachable: says nothing about the session.
+  }
+}
+
 /**
  * API client wrapping fetch with:
  * - Base URL from environment
@@ -141,9 +178,7 @@ class ApiClient {
     }
 
     if (res.status === 401 && !(await isCredentialRejection(res, path))) {
-      // Session expired mid-session — redirect with informative message
-      toast.error('Your session has expired. Please sign in again.');
-      window.location.href = '/login';
+      handleExpiredSession();
       throw new ApiError(401, { code: 'UNAUTHORIZED', message: 'Session expired' });
     }
 

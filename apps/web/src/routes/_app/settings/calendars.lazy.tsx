@@ -7,7 +7,7 @@ export const Route = createLazyFileRoute('/_app/settings/calendars')({
   component: CalendarsPage,
 });
 
-export default function CalendarsPage() {
+function CalendarsPage() {
   return (
     <SettingsLayout>
       <CalendarSettings />

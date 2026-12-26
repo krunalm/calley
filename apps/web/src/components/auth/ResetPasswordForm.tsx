@@ -56,7 +56,7 @@ export function ResetPasswordForm({ token }: ResetPasswordFormProps) {
       await resetPassword.mutateAsync({ token, password: data.password });
       setSuccess(true);
     } catch (err) {
-      if (err instanceof ApiError) {
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 429) {
         setError('root', {
           message: 'Reset link is invalid or has expired. Please request a new one.',
         });

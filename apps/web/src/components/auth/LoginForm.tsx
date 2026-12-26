@@ -35,8 +35,10 @@ export function LoginForm() {
       if (err instanceof ApiError) {
         if (err.status === 423) {
           setError('root', { message: 'Account is temporarily locked. Please try again later.' });
-        } else {
+        } else if (err.status === 401) {
           setError('root', { message: 'Invalid email or password.' });
+        } else {
+          setError('root', { message: 'Could not sign you in. Please try again.' });
         }
       }
     }

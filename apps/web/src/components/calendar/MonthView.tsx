@@ -4,113 +4,80 @@ import {
   endOfMonth,
   endOfWeek,
   format,
+  isSameDay,
   isSameMonth,
   startOfMonth,
   startOfWeek,
   subMonths,
 } from 'date-fns';
 import { motion, useReducedMotion } from 'framer-motion';
-import { useCallback, useMemo } from 'react';
+import { useMemo } from 'react';
 
-import { useCategories } from '@/hooks/use-categories';
+import { calendarTaskFilter, useTaskActions } from '@/hooks/use-calendar-tasks';
+import { useCategoryMap } from '@/hooks/use-categories';
+import { useDisplayPreferences } from '@/hooks/use-display-preferences';
 import { useEventsByDate } from '@/hooks/use-events';
-import { useToggleTask } from '@/hooks/use-task-mutations';
 import { useTasksByDate } from '@/hooks/use-tasks';
+import { useToday } from '@/hooks/use-today';
+import { useUserTimezone } from '@/hooks/use-user-timezone';
+import { dateKey, dayRange } from '@/lib/calendar-dates';
 import { staggerContainer, staggerItem } from '@/lib/motion';
 import { useCalendarStore } from '@/stores/calendar-store';
-import { useUIStore } from '@/stores/ui-store';
 
+import { CalendarLoadError } from './CalendarLoadError';
 import { DayCell } from './DayCell';
 
-import type { CalendarCategory, Event, Task } from '@calley/shared';
+import type { Event, Task } from '@calley/shared';
 
-const DAY_HEADERS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-
-// Only unfinished tasks are shown on the calendar grid (see WeekView).
-const CALENDAR_TASK_STATUSES = ['todo', 'in_progress'];
+// Stable, so that a memoised cell without items stays untouched
+const NO_EVENTS: Event[] = [];
+const NO_TASKS: Task[] = [];
 
 export function MonthView() {
-  const { currentDate } = useCalendarStore();
-  const { data: categories = [] } = useCategories();
-  const { openTaskDrawer } = useUIStore();
-  const toggleTask = useToggleTask();
-
-  // Calculate date range for the visible grid, including buffer for prefetch
-  const monthStart = startOfMonth(currentDate);
-  const monthEnd = endOfMonth(currentDate);
-  const gridStart = startOfWeek(monthStart, { weekStartsOn: 0 });
-  const gridEnd = endOfWeek(monthEnd, { weekStartsOn: 0 });
-
-  // Fetch events for visible range + 1 month buffer
-  const fetchStart = subMonths(gridStart, 1).toISOString();
-  const fetchEnd = addMonths(gridEnd, 1).toISOString();
-  const { eventsByDate, isLoading } = useEventsByDate(fetchStart, fetchEnd);
-  const { tasksByDate } = useTasksByDate({
-    dueStart: fetchStart,
-    dueEnd: fetchEnd,
-    status: CALENDAR_TASK_STATUSES,
-  });
-
-  // Build category lookup map
-  const categoryMap = useMemo(() => {
-    const map = new Map<string, CalendarCategory>();
-    for (const cat of categories) {
-      map.set(cat.id, cat);
-    }
-    return map;
-  }, [categories]);
-
-  // Generate grid days
-  const gridStartTime = gridStart.getTime();
-  const gridEndTime = gridEnd.getTime();
-  const days = useMemo(
-    () => eachDayOfInterval({ start: new Date(gridStartTime), end: new Date(gridEndTime) }),
-    [gridStartTime, gridEndTime],
-  );
-
-  // Split days into weeks
-  const weeks = useMemo(() => {
-    const result: Date[][] = [];
-    for (let i = 0; i < days.length; i += 7) {
-      result.push(days.slice(i, i + 7));
-    }
-    return result;
-  }, [days]);
-
+  const currentDate = useCalendarStore((s) => s.currentDate);
+  const timezone = useUserTimezone();
+  const { weekStartsOn } = useDisplayPreferences();
+  const categories = useCategoryMap();
+  const { openTask, toggleTask } = useTaskActions();
+  const today = useToday();
   const prefersReducedMotion = useReducedMotion();
 
-  const handleTaskClick = useCallback(
-    (task: Task) => openTaskDrawer({ taskId: task.id, instanceDate: task.instanceDate }),
-    [openTaskDrawer],
+  // The grid covers whole weeks, so the month's first and last carry spill-over days
+  const monthKey = startOfMonth(currentDate).getTime();
+  const days = useMemo(
+    () =>
+      eachDayOfInterval({
+        start: startOfWeek(monthKey, { weekStartsOn }),
+        end: endOfWeek(endOfMonth(monthKey), { weekStartsOn }),
+      }),
+    [monthKey, weekStartsOn],
   );
+  const weeks = Array.from({ length: days.length / 7 }, (_, i) => days.slice(i * 7, i * 7 + 7));
+  const dayNames = weeks[0].map((day) => format(day, 'EEE'));
 
-  const handleTaskToggle = useCallback(
-    (task: Task) => {
-      // Only one-off tasks toggle from the grid; a recurring occurrence's
-      // checkbox must not mark the whole series done.
-      if (!task.rrule && !task.recurringTaskId && !task.isRecurringInstance) {
-        toggleTask.mutate(task.id);
-      }
-    },
-    [toggleTask],
+  // The months before and after too, so they are there when stepping to them
+  const range = dayRange(subMonths(days[0], 1), addMonths(days[days.length - 1], 1), timezone);
+  const { eventsByDate, isLoading, isLoadingError, refetch } = useEventsByDate(
+    range.start,
+    range.end,
   );
+  const { tasksByDate } = useTasksByDate(calendarTaskFilter(range));
 
-  if (isLoading) {
-    return <MonthViewSkeleton />;
-  }
+  if (isLoading) return <MonthViewSkeleton dayNames={dayNames} />;
+  if (isLoadingError) return <CalendarLoadError onRetry={refetch} />;
 
   return (
     <div className="flex h-full flex-col" role="grid" aria-label="Calendar month view">
       {/* Day headers */}
       <div className="grid grid-cols-7 border-b border-[var(--border)]" role="row">
-        {DAY_HEADERS.map((day) => (
+        {dayNames.map((name) => (
           <div
-            key={day}
+            key={name}
             className="border-r border-[var(--border)] px-2 py-1.5 text-center text-xs font-semibold text-[var(--muted-foreground)]"
             role="columnheader"
           >
-            <span className="hidden sm:inline">{day}</span>
-            <span className="sm:hidden">{day.charAt(0)}</span>
+            <span className="hidden sm:inline">{name}</span>
+            <span className="sm:hidden">{name.charAt(0)}</span>
           </div>
         ))}
       </div>
@@ -130,20 +97,18 @@ export function MonthView() {
             variants={prefersReducedMotion ? undefined : staggerItem}
           >
             {week.map((day) => {
-              const dateKey = format(day, 'yyyy-MM-dd');
-              const dayEvents: Event[] = eventsByDate.get(dateKey) ?? [];
-              const dayTasks: Task[] = tasksByDate.get(dateKey) ?? [];
-
+              const key = dateKey(day);
               return (
                 <DayCell
-                  key={dateKey}
+                  key={key}
                   date={day}
+                  isToday={isSameDay(day, today)}
                   isCurrentMonth={isSameMonth(day, currentDate)}
-                  events={dayEvents}
-                  tasks={dayTasks}
-                  categories={categoryMap}
-                  onTaskClick={handleTaskClick}
-                  onTaskToggle={handleTaskToggle}
+                  events={eventsByDate.get(key) ?? NO_EVENTS}
+                  tasks={tasksByDate.get(key) ?? NO_TASKS}
+                  categories={categories}
+                  onTaskClick={openTask}
+                  onTaskToggle={toggleTask}
                 />
               );
             })}
@@ -154,12 +119,12 @@ export function MonthView() {
   );
 }
 
-function MonthViewSkeleton() {
+function MonthViewSkeleton({ dayNames }: { dayNames: string[] }) {
   return (
     <div className="flex h-full flex-col">
       {/* Day headers skeleton */}
       <div className="grid grid-cols-7 border-b border-[var(--border)]">
-        {DAY_HEADERS.map((day) => (
+        {dayNames.map((day) => (
           <div
             key={day}
             className="border-r border-[var(--border)] px-2 py-1.5 text-center text-xs font-semibold text-[var(--muted-foreground)]"

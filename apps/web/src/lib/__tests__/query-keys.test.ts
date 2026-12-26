@@ -18,7 +18,7 @@ describe('queryKeys', () => {
     for (const key of [
       queryKeys.events.range(RANGE_START, RANGE_END),
       queryKeys.events.detail('evt_1'),
-      queryKeys.events.occurrences('evt_1', RANGE_START, RANGE_END),
+      queryKeys.events.detail('evt_1', RANGE_START),
     ]) {
       expect(key.slice(0, root.length)).toEqual([...root]);
     }
@@ -54,11 +54,9 @@ describe('queryKeys', () => {
     expect(queryKeys.tasks.detail('task_1')).toEqual(queryKeys.tasks.detail('task_1'));
   });
 
-  it('keys reminders by both item type and id', () => {
-    // A task and an event can share an id shape, so the type has to be part of
-    // the key or one item's reminders would answer for the other's.
-    expect(queryKeys.reminders.byItem('event', 'x')).not.toEqual(
-      queryKeys.reminders.byItem('task', 'x'),
+  it('separates the occurrences of a series', () => {
+    expect(queryKeys.events.detail('evt_1', RANGE_START)).not.toEqual(
+      queryKeys.events.detail('evt_1', RANGE_END),
     );
   });
 

@@ -1,73 +1,82 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { formatInTimeZone } from 'date-fns-tz';
 import { toast } from 'sonner';
 
-import { apiClient, ApiError } from '@/lib/api-client';
+import { apiClient } from '@/lib/api-client';
+import { toastMutationError } from '@/lib/mutation-error';
+import { applyOptimisticEdit, isInScope, optimisticId } from '@/lib/occurrence';
 import { queryKeys } from '@/lib/query-keys';
 
 import type { CreateEventInput, EditScope, Event, UpdateEventInput } from '@calley/shared';
+import type { QueryClient } from '@tanstack/react-query';
 
-type EventsCache = [readonly unknown[], Event[] | undefined][];
+type EventsCache = [readonly unknown[], Event[]][];
 
-/** Snapshot all event range query caches for rollback. */
-function snapshotEventCaches(queryClient: ReturnType<typeof useQueryClient>): EventsCache {
-  return queryClient.getQueriesData<Event[]>({ queryKey: queryKeys.events.all });
+/** Fields that say when an event happens, and so belong to one occurrence. */
+const DATE_FIELDS = ['startAt', 'endAt', 'isAllDay', 'rrule'] as const;
+
+/** Snapshot the event range caches for rollback. */
+function snapshotEventCaches(queryClient: QueryClient): EventsCache {
+  return queryClient
+    .getQueriesData<Event[]>({ queryKey: queryKeys.events.all })
+    .filter((entry): entry is [readonly unknown[], Event[]] => Array.isArray(entry[1]));
 }
 
-/** Restore all event range query caches from a snapshot. */
-function restoreEventCaches(queryClient: ReturnType<typeof useQueryClient>, snapshot: EventsCache) {
-  for (const [key, data] of snapshot) {
-    queryClient.setQueryData(key, data);
-  }
+/** Rewrite every cached range, returning what they held before. */
+async function updateEventCaches(queryClient: QueryClient, update: (events: Event[]) => Event[]) {
+  await queryClient.cancelQueries({ queryKey: queryKeys.events.all });
+  const snapshot = snapshotEventCaches(queryClient);
+  for (const [key, events] of snapshot) queryClient.setQueryData(key, update(events));
+  return { snapshot };
+}
+
+function restoreEventCaches(queryClient: QueryClient, snapshot: EventsCache | undefined) {
+  for (const [key, events] of snapshot ?? []) queryClient.setQueryData(key, events);
+}
+
+/** `/events/:id` with the occurrence and scope a change is aimed at. */
+function eventPath(eventId: string, scope?: EditScope, instanceDate?: string): string {
+  const params = new URLSearchParams();
+  if (scope) params.set('scope', scope);
+  if (instanceDate) params.set('instanceDate', instanceDate);
+  const qs = params.toString();
+  return `/events/${eventId}${qs ? `?${qs}` : ''}`;
 }
 
 export function useCreateEvent() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (data: CreateEventInput) => apiClient.post<Event>('/events', data),
-    onMutate: async (newEventData) => {
-      await queryClient.cancelQueries({ queryKey: queryKeys.events.all });
-      const snapshot = snapshotEventCaches(queryClient);
-
-      // Optimistically add a placeholder event to all matching range caches
+    onMutate: async (data) => {
+      const now = new Date().toISOString();
       const placeholder: Event = {
-        id: `optimistic-${Date.now()}`,
+        id: optimisticId(),
         userId: '',
-        categoryId: newEventData.categoryId,
-        title: newEventData.title,
-        description: newEventData.description ?? null,
-        location: newEventData.location ?? null,
-        startAt: newEventData.startAt,
-        endAt: newEventData.endAt,
-        isAllDay: newEventData.isAllDay ?? false,
-        color: newEventData.color ?? null,
-        visibility: newEventData.visibility ?? 'private',
-        rrule: newEventData.rrule ?? null,
+        categoryId: data.categoryId,
+        title: data.title,
+        description: data.description ?? null,
+        location: data.location ?? null,
+        startAt: data.startAt,
+        endAt: data.endAt,
+        isAllDay: data.isAllDay ?? false,
+        color: data.color ?? null,
+        visibility: data.visibility ?? 'private',
+        rrule: data.rrule ?? null,
+        timezone: null,
         exDates: [],
         recurringEventId: null,
         originalDate: null,
-        createdAt: formatInTimeZone(new Date(), 'UTC', "yyyy-MM-dd'T'HH:mm:ssXXX"),
-        updatedAt: formatInTimeZone(new Date(), 'UTC', "yyyy-MM-dd'T'HH:mm:ssXXX"),
+        createdAt: now,
+        updatedAt: now,
         deletedAt: null,
       };
-
-      for (const [key, data] of snapshot) {
-        if (Array.isArray(data)) {
-          queryClient.setQueryData(key, [...data, placeholder]);
-        }
-      }
-
-      return { snapshot };
+      return updateEventCaches(queryClient, (events) => [...events, placeholder]);
     },
     onSuccess: () => {
       toast.success('Event created');
     },
     onError: (err, _vars, context) => {
-      if (context?.snapshot) {
-        restoreEventCaches(queryClient, context.snapshot);
-      }
-      if (err instanceof ApiError && err.status === 429) return;
-      toast.error('Failed to create event');
+      restoreEventCaches(queryClient, context?.snapshot);
+      toastMutationError(err, 'Failed to create event');
     },
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.events.all });
@@ -75,57 +84,33 @@ export function useCreateEvent() {
   });
 }
 
-interface UpdateEventVars {
+interface EventTargetVars {
   eventId: string;
-  data: UpdateEventInput;
   scope?: EditScope;
+  /** The occurrence of a series that was edited; the times sent with it are its own. */
   instanceDate?: string;
 }
 
 export function useUpdateEvent() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ eventId, data, scope, instanceDate }: UpdateEventVars) => {
-      const params = new URLSearchParams();
-      if (scope) params.set('scope', scope);
-      if (instanceDate) params.set('instanceDate', instanceDate);
-      const qs = params.toString();
-      const path = `/events/${eventId}${qs ? `?${qs}` : ''}`;
-      return apiClient.patch<Event>(path, data);
-    },
-    onMutate: async ({ eventId, data }) => {
-      await queryClient.cancelQueries({ queryKey: queryKeys.events.all });
-      const snapshot = snapshotEventCaches(queryClient);
-
-      // Optimistically update the event in all matching range caches
-      for (const [key, cacheData] of snapshot) {
-        if (Array.isArray(cacheData)) {
-          queryClient.setQueryData(
-            key,
-            cacheData.map((event) =>
-              event.id === eventId
-                ? {
-                    ...event,
-                    ...data,
-                    updatedAt: formatInTimeZone(new Date(), 'UTC', "yyyy-MM-dd'T'HH:mm:ssXXX"),
-                  }
-                : event,
-            ),
-          );
-        }
-      }
-
-      return { snapshot };
-    },
+    mutationFn: ({
+      eventId,
+      data,
+      scope,
+      instanceDate,
+    }: EventTargetVars & { data: UpdateEventInput }) =>
+      apiClient.patch<Event>(eventPath(eventId, scope, instanceDate), data),
+    onMutate: ({ eventId, data, scope, instanceDate }) =>
+      updateEventCaches(queryClient, (events) =>
+        applyOptimisticEdit(events, { id: eventId, scope, instanceDate }, data, DATE_FIELDS),
+      ),
     onSuccess: () => {
       toast.success('Event updated');
     },
     onError: (err, _vars, context) => {
-      if (context?.snapshot) {
-        restoreEventCaches(queryClient, context.snapshot);
-      }
-      if (err instanceof ApiError && err.status === 429) return;
-      toast.error('Failed to update event');
+      restoreEventCaches(queryClient, context?.snapshot);
+      toastMutationError(err, 'Failed to update event');
     },
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.events.all });
@@ -133,51 +118,42 @@ export function useUpdateEvent() {
   });
 }
 
-interface DeleteEventVars {
-  eventId: string;
-  scope?: EditScope;
-  instanceDate?: string;
-}
-
 export function useDeleteEvent() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ eventId, scope, instanceDate }: DeleteEventVars) => {
-      const params = new URLSearchParams();
-      if (scope) params.set('scope', scope);
-      if (instanceDate) params.set('instanceDate', instanceDate);
-      const qs = params.toString();
-      const path = `/events/${eventId}${qs ? `?${qs}` : ''}`;
-      return apiClient.delete(path);
-    },
-    onMutate: async ({ eventId }) => {
-      await queryClient.cancelQueries({ queryKey: queryKeys.events.all });
-      const snapshot = snapshotEventCaches(queryClient);
-
-      // Optimistically remove the event from all matching range caches
-      for (const [key, cacheData] of snapshot) {
-        if (Array.isArray(cacheData)) {
-          queryClient.setQueryData(
-            key,
-            cacheData.filter((event) => event.id !== eventId),
-          );
-        }
-      }
-
-      return { snapshot };
-    },
+    mutationFn: ({ eventId, scope, instanceDate }: EventTargetVars) =>
+      apiClient.delete(eventPath(eventId, scope, instanceDate)),
+    onMutate: ({ eventId, scope, instanceDate }) =>
+      updateEventCaches(queryClient, (events) =>
+        events.filter((event) => !isInScope(event, { id: eventId, scope, instanceDate })),
+      ),
     onSuccess: () => {
       toast.success('Event deleted');
     },
     onError: (err, _vars, context) => {
-      if (context?.snapshot) {
-        restoreEventCaches(queryClient, context.snapshot);
-      }
-      if (err instanceof ApiError && err.status === 429) return;
-      toast.error('Failed to delete event');
+      restoreEventCaches(queryClient, context?.snapshot);
+      toastMutationError(err, 'Failed to delete event');
     },
     onSettled: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.events.all });
     },
+  });
+}
+
+/** Copies an event as a new one-off; for a series, the given occurrence. */
+export function useDuplicateEvent() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ eventId, instanceDate }: Omit<EventTargetVars, 'scope'>) =>
+      apiClient.post<Event>(
+        `/events/${eventId}/duplicate${
+          instanceDate ? `?instanceDate=${encodeURIComponent(instanceDate)}` : ''
+        }`,
+      ),
+    onSuccess: () => {
+      toast.success('Event duplicated');
+      queryClient.invalidateQueries({ queryKey: queryKeys.events.all });
+    },
+    onError: (err) => toastMutationError(err, 'Failed to duplicate event'),
   });
 }

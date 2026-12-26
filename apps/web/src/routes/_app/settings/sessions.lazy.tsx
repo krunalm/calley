@@ -7,7 +7,7 @@ export const Route = createLazyFileRoute('/_app/settings/sessions')({
   component: SessionsPage,
 });
 
-export default function SessionsPage() {
+function SessionsPage() {
   return (
     <SettingsLayout>
       <SessionSettings />

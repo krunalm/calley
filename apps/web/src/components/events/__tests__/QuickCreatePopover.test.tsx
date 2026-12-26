@@ -15,14 +15,17 @@ vi.mock('date-fns-tz', () => ({
 
 vi.mock('@/components/ui/Popover', () => ({
   Popover: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+  PopoverAnchor: ({ children }: { children: React.ReactNode }) => <>{children}</>,
   PopoverTrigger: ({ children }: { children: React.ReactNode }) => <>{children}</>,
   PopoverContent: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }));
 
 vi.mock('@/hooks/use-categories', () => ({
-  useCategories: () => ({
-    data: [{ id: 'cat_default', name: 'Personal', isDefault: true }],
-  }),
+  useCategoryList: () => [{ id: 'cat_default', name: 'Personal', isDefault: true }],
+}));
+
+vi.mock('@/hooks/use-display-preferences', () => ({
+  useDisplayPreferences: () => ({ weekStartsOn: 0, timeFormat: '12h' }),
 }));
 
 vi.mock('@/hooks/use-event-mutations', () => ({
@@ -38,10 +41,8 @@ vi.mock('@/hooks/use-user-timezone', () => ({
 }));
 
 vi.mock('@/stores/ui-store', () => ({
-  useUIStore: () => ({
-    openEventDrawer: mockOpenEventDrawer,
-    openTaskDrawer: mockOpenTaskDrawer,
-  }),
+  useUIStore: (select: (state: object) => unknown) =>
+    select({ openEventDrawer: mockOpenEventDrawer, openTaskDrawer: mockOpenTaskDrawer }),
 }));
 
 import { QuickCreatePopover } from '@/components/events/QuickCreatePopover';
@@ -126,15 +127,19 @@ describe('QuickCreatePopover', () => {
     });
   });
 
-  it('opens the task drawer from More options when Task is selected', async () => {
+  it('hands what was entered to the task drawer from More options', async () => {
     const user = userEvent.setup();
-    renderPopover();
+    const defaultTime = new Date('2026-03-15T14:30:00Z');
+    renderPopover({ defaultTime });
 
+    await user.type(screen.getByPlaceholderText('Event title'), 'Call back');
     await user.click(screen.getByRole('button', { name: 'Task' }));
     await user.click(screen.getByRole('button', { name: 'More options' }));
 
     expect(mockOpenTaskDrawer).toHaveBeenCalledWith({
       defaultDate: new Date('2026-03-15T00:00:00Z'),
+      defaultTime,
+      defaultTitle: 'Call back',
     });
     expect(mockOpenEventDrawer).not.toHaveBeenCalled();
   });

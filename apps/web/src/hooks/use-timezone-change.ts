@@ -1,39 +1,33 @@
-import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef } from 'react';
 
-import { queryKeys } from '@/lib/query-keys';
-import { getNowInUserTimezone, useCalendarStore } from '@/stores/calendar-store';
+import { useUserTimezone } from '@/hooks/use-user-timezone';
+import { browserTimezone } from '@/lib/browser-timezone';
+import { useCalendarStore } from '@/stores/calendar-store';
 
 /**
- * Hook that detects browser timezone changes (e.g. user travels,
- * DST transition occurs, or system timezone is changed) and
- * invalidates cached calendar data so views re-render with
- * correct local times.
+ * Keeps "today" and the day being shown on the user's profile timezone — once the
+ * profile has loaded, and whenever it is changed in the settings.
  *
- * Spec §8.4: "Handle timezone changes and DST transitions."
- *
- * Checks every 60 seconds whether the detected timezone has changed.
+ * The browser's own timezone can change too (the user travels). Everything is shown
+ * in the profile timezone, so no times change, but the wall-clock date held in the
+ * store was built from the old offset and has to be taken again.
  */
 export function useTimezoneChange() {
-  const queryClient = useQueryClient();
-  const setDate = useCalendarStore((s) => s.setDate);
-  const lastTimezoneRef = useRef(Intl.DateTimeFormat().resolvedOptions().timeZone);
+  const timezone = useUserTimezone();
+  const setTimezone = useCalendarStore((s) => s.setTimezone);
+  const navigate = useCalendarStore((s) => s.navigate);
+  const lastBrowserTimezone = useRef(browserTimezone());
+
+  useEffect(() => setTimezone(timezone), [timezone, setTimezone]);
 
   useEffect(() => {
     const interval = setInterval(() => {
-      const currentTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-      if (currentTz !== lastTimezoneRef.current) {
-        lastTimezoneRef.current = currentTz;
-
-        // Invalidate all date-dependent caches so views re-render
-        queryClient.invalidateQueries({ queryKey: queryKeys.events.all });
-        queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
-
-        // Nudge the calendar store to trigger a re-render
-        setDate(getNowInUserTimezone(currentTz));
-      }
+      const current = browserTimezone();
+      if (current === lastBrowserTimezone.current) return;
+      lastBrowserTimezone.current = current;
+      navigate('today');
     }, 60_000);
 
     return () => clearInterval(interval);
-  }, [queryClient, setDate]);
+  }, [navigate]);
 }

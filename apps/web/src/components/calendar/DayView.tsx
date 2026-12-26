@@ -1,105 +1,33 @@
-import { addDays, format, isToday, subDays } from 'date-fns';
-import { useCallback, useMemo } from 'react';
+import { addDays, format, isSameDay, startOfDay, subDays } from 'date-fns';
+import { useMemo } from 'react';
 
-import { useCategories } from '@/hooks/use-categories';
-import { useEventsByDate } from '@/hooks/use-events';
-import { useToggleTask } from '@/hooks/use-task-mutations';
-import { useTasksByDate } from '@/hooks/use-tasks';
+import { useTaskActions } from '@/hooks/use-calendar-tasks';
+import { useCategoryMap } from '@/hooks/use-categories';
+import { useDayColumns } from '@/hooks/use-day-columns';
+import { useToday } from '@/hooks/use-today';
 import { useUserTimezone } from '@/hooks/use-user-timezone';
-import { segmentEventForDay } from '@/lib/event-segments';
+import { dayRange } from '@/lib/calendar-dates';
 import { cn } from '@/lib/utils';
 import { useCalendarStore } from '@/stores/calendar-store';
-import { useUIStore } from '@/stores/ui-store';
 
 import { AllDayRow } from './AllDayRow';
+import { CalendarLoadError } from './CalendarLoadError';
 import { TimeGrid } from './TimeGrid';
 
-import type { CalendarCategory, Event, Task } from '@calley/shared';
-
-// Only unfinished tasks are shown on the calendar grid (see WeekView).
-const CALENDAR_TASK_STATUSES = ['todo', 'in_progress'];
-
 export function DayView() {
-  const { currentDate } = useCalendarStore();
-  const { data: categories = [] } = useCategories();
-  const userTimezone = useUserTimezone();
-  const { openTaskDrawer } = useUIStore();
-  const toggleTask = useToggleTask();
+  const currentDate = useCalendarStore((s) => s.currentDate);
+  const timezone = useUserTimezone();
+  const categories = useCategoryMap();
+  const { openTask, toggleTask } = useTaskActions();
+  const isToday = isSameDay(currentDate, useToday());
 
-  // Fetch events for current day + 1 day buffer on each side
-  const fetchStart = subDays(currentDate, 1).toISOString();
-  const fetchEnd = addDays(currentDate, 2).toISOString();
-  const { eventsByDate, isLoading } = useEventsByDate(fetchStart, fetchEnd);
-  const { tasksByDate } = useTasksByDate({
-    dueStart: fetchStart,
-    dueEnd: fetchEnd,
-    status: CALENDAR_TASK_STATUSES,
-  });
+  const days = useMemo(() => [startOfDay(currentDate)], [currentDate]);
+  // One day more on each side, so the neighbouring days are there when stepping to them
+  const range = dayRange(subDays(days[0], 1), addDays(days[0], 1), timezone);
+  const { columns, isLoading, isLoadingError, refetch } = useDayColumns(days, range);
 
-  // Build category lookup map
-  const categoryMap = useMemo(() => {
-    const map = new Map<string, CalendarCategory>();
-    for (const cat of categories) {
-      map.set(cat.id, cat);
-    }
-    return map;
-  }, [categories]);
-
-  // Single day as an array (for reusing TimeGrid and AllDayRow)
-  const days = useMemo(() => [currentDate], [currentDate]);
-
-  // Build column data
-  const { columns, allDayEventsByDate } = useMemo(() => {
-    const dateKey = format(currentDate, 'yyyy-MM-dd');
-    const dayEvents: Event[] = eventsByDate.get(dateKey) ?? [];
-    const dayTasks: Task[] = tasksByDate.get(dateKey) ?? [];
-
-    // Clamp timed events to this day so a block never wraps below zero
-    // (cross-midnight events appear as two day-true segments instead).
-    const timedEvents = dayEvents
-      .filter((e) => !e.isAllDay)
-      .map((e) => segmentEventForDay(e, currentDate, userTimezone))
-      .filter((e): e is Event => e !== null);
-
-    const cols = [
-      {
-        date: currentDate,
-        dateKey,
-        events: timedEvents,
-        tasks: dayTasks,
-      },
-    ];
-
-    const allDay = new Map<string, Event[]>();
-    const allDayEvents = dayEvents.filter((e) => e.isAllDay);
-    if (allDayEvents.length > 0) {
-      allDay.set(dateKey, allDayEvents);
-    }
-
-    return { columns: cols, allDayEventsByDate: allDay };
-  }, [currentDate, eventsByDate, tasksByDate, userTimezone]);
-
-  const handleTaskClick = useCallback(
-    (task: Task) => openTaskDrawer({ taskId: task.id, instanceDate: task.instanceDate }),
-    [openTaskDrawer],
-  );
-
-  const handleTaskToggle = useCallback(
-    (task: Task) => {
-      // Only one-off tasks toggle from the grid; a recurring occurrence's
-      // checkbox must not mark the whole series done.
-      if (!task.rrule && !task.recurringTaskId && !task.isRecurringInstance) {
-        toggleTask.mutate(task.id);
-      }
-    },
-    [toggleTask],
-  );
-
-  if (isLoading) {
-    return <DayViewSkeleton />;
-  }
-
-  const today = isToday(currentDate);
+  if (isLoading) return <DayViewSkeleton />;
+  if (isLoadingError) return <CalendarLoadError onRetry={refetch} />;
 
   return (
     <div className="flex h-full flex-col" role="grid" aria-label="Calendar day view">
@@ -112,9 +40,9 @@ export function DayView() {
           <div
             className={cn(
               'flex h-12 w-12 items-center justify-center rounded-full text-xl font-semibold',
-              today && 'bg-[var(--primary)] text-[var(--primary-foreground)]',
+              isToday && 'bg-[var(--primary)] text-[var(--primary-foreground)]',
             )}
-            aria-current={today ? 'date' : undefined}
+            aria-current={isToday ? 'date' : undefined}
           >
             {format(currentDate, 'd')}
           </div>
@@ -122,7 +50,7 @@ export function DayView() {
             <span
               className={cn(
                 'text-sm font-semibold uppercase tracking-wider',
-                today ? 'text-[var(--primary)]' : 'text-[var(--muted-foreground)]',
+                isToday ? 'text-[var(--primary)]' : 'text-[var(--muted-foreground)]',
               )}
             >
               {format(currentDate, 'EEEE')}
@@ -134,15 +62,14 @@ export function DayView() {
         </div>
       </div>
 
-      {/* All-day events row */}
-      <AllDayRow days={days} allDayEventsByDate={allDayEventsByDate} categories={categoryMap} />
+      <AllDayRow columns={columns} categories={categories} />
 
       {/* Time grid — single column gets full width for detailed event blocks */}
       <TimeGrid
         columns={columns}
-        categories={categoryMap}
-        onTaskClick={handleTaskClick}
-        onTaskToggle={handleTaskToggle}
+        categories={categories}
+        onTaskClick={openTask}
+        onTaskToggle={toggleTask}
       />
     </div>
   );

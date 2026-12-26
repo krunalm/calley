@@ -15,7 +15,13 @@ vi.mock('sonner', () => ({
 
 import { toast } from 'sonner';
 
-import { apiClient, ApiError, isInvalidCredentials } from '@/lib/api-client';
+import {
+  apiClient,
+  ApiError,
+  isInvalidCredentials,
+  setSigningOut,
+  verifySession,
+} from '@/lib/api-client';
 
 const toastMock = toast as unknown as {
   error: ReturnType<typeof vi.fn>;
@@ -162,8 +168,20 @@ describe('401 handling', () => {
 
     await expect(apiClient.get('/events')).rejects.toBeInstanceOf(ApiError);
 
-    expect(window.location.href).toBe('/login');
-    expect(toastMock.error).toHaveBeenCalledWith(expect.stringContaining('session has expired'));
+    expect(window.location.href).toBe('/login?error=session_expired');
+  });
+
+  it('does not call it an expired session when the user is signing out', async () => {
+    fetchMock.mockResolvedValue(errorResponse(401, 'UNAUTHORIZED'));
+    setSigningOut(true);
+
+    await expect(apiClient.get('/events')).rejects.toBeInstanceOf(ApiError);
+    await verifySession();
+    expect(window.location.href).toBe('');
+
+    setSigningOut(false);
+    await verifySession();
+    expect(window.location.href).toBe('/login?error=session_expired');
   });
 
   it('leaves a pre-session endpoint to render its own error', async () => {
@@ -195,7 +213,7 @@ describe('401 handling', () => {
 
     await expect(apiClient.get('/events')).rejects.toBeInstanceOf(ApiError);
 
-    expect(window.location.href).toBe('/login');
+    expect(window.location.href).toBe('/login?error=session_expired');
   });
 });
 

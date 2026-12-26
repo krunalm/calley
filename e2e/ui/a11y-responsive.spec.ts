@@ -243,6 +243,7 @@ test.describe('UI — responsive layout', () => {
   test('the agenda view renders on a mobile viewport', async ({ authedPage }) => {
     await authedPage.setViewportSize({ width: 390, height: 844 });
     await authedPage.reload();
+    await expect(authedPage.getByRole('button', { name: /user menu/i })).toBeVisible();
     await authedPage.locator('body').click({ position: { x: 4, y: 4 }, force: true });
     await authedPage.keyboard.press('a');
 
@@ -277,6 +278,7 @@ test.describe('UI — responsive layout', () => {
   test('the task panel opens over the calendar on mobile', async ({ authedPage }) => {
     await authedPage.setViewportSize({ width: 390, height: 844 });
     await authedPage.reload();
+    await expect(authedPage.getByRole('button', { name: /user menu/i })).toBeVisible();
     await authedPage.locator('body').click({ position: { x: 4, y: 4 }, force: true });
     await authedPage.keyboard.press('t');
 

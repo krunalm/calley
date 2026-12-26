@@ -4,7 +4,7 @@ import { DEFAULT_CATEGORY_COLOR, MAX_CATEGORIES_PER_USER } from '@calley/shared'
 
 import { db } from '../db';
 import { calendarCategories, eventExceptions, events, tasks } from '../db/schema';
-import { AppError } from '../lib/errors';
+import { AppError, isUniqueViolation } from '../lib/errors';
 import { logger } from '../lib/logger';
 import { sseService } from './sse.service';
 
@@ -37,15 +37,6 @@ interface CategoryResponse {
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────
-
-/** Postgres SQLSTATE for `unique_violation`. */
-const UNIQUE_VIOLATION = '23505';
-
-function isUniqueViolation(err: unknown): boolean {
-  if (typeof err !== 'object' || !err) return false;
-  if ('code' in err && err.code === UNIQUE_VIOLATION) return true;
-  return err instanceof Error && err.cause !== undefined && isUniqueViolation(err.cause);
-}
 
 function toCategoryResponse(row: CategoryRow): CategoryResponse {
   return {

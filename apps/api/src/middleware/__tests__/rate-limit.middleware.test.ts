@@ -10,7 +10,7 @@ const multi = {
 };
 
 vi.mock('../../lib/redis', () => ({
-  redis: { multi: vi.fn(() => multi) },
+  redis: { multi: vi.fn(() => multi), zrem: vi.fn().mockResolvedValue(1) },
 }));
 
 vi.mock('../../lib/logger', () => ({
@@ -78,6 +78,15 @@ describe('rateLimit', () => {
     expect(res.status).toBe(200);
     expect(res.headers.get('X-RateLimit-Limit')).toBe('2');
     expect(res.headers.get('X-RateLimit-Remaining')).toBe('1');
+  });
+
+  it('does not count rejected requests, so a retrying client gets back in', async () => {
+    windowContains(3);
+
+    await makeApp(BASE).request('/');
+
+    const [key, , member] = vi.mocked(multi.zadd).mock.calls[0] as unknown[];
+    expect(redis.zrem).toHaveBeenCalledWith(key, member);
   });
 
   it('rejects with 429 and Retry-After once the limit is exceeded', async () => {

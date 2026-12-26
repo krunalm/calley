@@ -79,6 +79,16 @@ export interface ApiTask {
   deletedAt: string | null;
 }
 
+export interface ApiReminder {
+  id: string;
+  itemType: 'event' | 'task';
+  itemId: string;
+  minutesBefore: number;
+  method: 'push' | 'email' | 'both';
+  triggerAt: string;
+  sentAt: string | null;
+}
+
 export interface ApiErrorBody {
   error: {
     code: string;

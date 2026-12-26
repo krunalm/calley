@@ -1,5 +1,5 @@
 import { Worker } from 'bullmq';
-import { and, getTableName, inArray, isNotNull, lt, or } from 'drizzle-orm';
+import { and, eq, getTableName, inArray, isNotNull, lt, notExists, or } from 'drizzle-orm';
 
 import { db } from '../db';
 import {
@@ -157,6 +157,24 @@ async function cleanupSentReminders(): Promise<number> {
 }
 
 /**
+ * Delete reminders whose event or task no longer exists. `item_id` can point at either
+ * table, so no foreign key does this.
+ */
+async function cleanupOrphanedReminders(): Promise<number> {
+  const itemGone = (itemType: 'event' | 'task', table: typeof events | typeof tasks) =>
+    and(
+      eq(reminders.itemType, itemType),
+      notExists(db.select({ id: table.id }).from(table).where(eq(table.id, reminders.itemId))),
+    );
+
+  return deleteInBatches(
+    reminders,
+    reminders.id,
+    or(itemGone('event', events), itemGone('task', tasks)),
+  );
+}
+
+/**
  * Delete audit logs older than 90 days.
  */
 async function cleanupAuditLogs(): Promise<number> {
@@ -208,8 +226,9 @@ export function startCleanupWorker(): Worker {
 
       try {
         results.reminders = await cleanupSentReminders();
+        results.reminders += await cleanupOrphanedReminders();
       } catch (err) {
-        logger.error({ err }, 'Failed to cleanup sent reminders');
+        logger.error({ err }, 'Failed to cleanup reminders');
       }
 
       try {

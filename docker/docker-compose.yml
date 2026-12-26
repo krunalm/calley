@@ -3,6 +3,9 @@ services:
     build:
       context: ..
       dockerfile: apps/web/Dockerfile
+      args:
+        # Compiled into the client; without it the browser cannot subscribe to push.
+        VITE_VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
     restart: unless-stopped
     depends_on:
       - api
@@ -15,6 +18,8 @@ services:
       dockerfile: apps/api/Dockerfile
     restart: unless-stopped
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       db:
         condition: service_healthy
       redis:
@@ -27,6 +32,21 @@ services:
       timeout: 10s
       retries: 3
       start_period: 10s
+    networks:
+      - calley
+
+  # Creates or updates the database schema, then exits. The API waits for it.
+  migrate:
+    build:
+      context: ..
+      dockerfile: apps/api/Dockerfile
+    command: ['node', 'apps/api/dist/migrate.js']
+    restart: 'no'
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
     networks:
       - calley
 

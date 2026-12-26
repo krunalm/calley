@@ -122,7 +122,12 @@ vi.mock('../../lib/csrf', () => ({
   setCsrfCookie: vi.fn(),
   clearCsrfCookie: vi.fn(),
 }));
-vi.mock('../../lib/oauth', () => ({ googleOAuth: {}, githubOAuth: {} }));
+vi.mock('../../lib/oauth', () => ({
+  googleOAuth: {},
+  githubOAuth: {},
+  isGoogleOAuthConfigured: false,
+  isGithubOAuthConfigured: false,
+}));
 vi.mock('../../services/reminder.service', () => ({ reminderService: {} }));
 vi.mock('../../services/search.service', () => ({ searchService: {} }));
 vi.mock('../../services/sse.service', () => ({ sseService: {} }));

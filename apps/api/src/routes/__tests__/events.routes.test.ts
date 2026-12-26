@@ -129,6 +129,8 @@ vi.mock('../../lib/csrf', () => ({
 vi.mock('../../lib/oauth', () => ({
   googleOAuth: {},
   githubOAuth: {},
+  isGoogleOAuthConfigured: false,
+  isGithubOAuthConfigured: false,
 }));
 
 import { app } from '../../app';

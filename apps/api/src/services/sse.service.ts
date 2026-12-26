@@ -1,4 +1,9 @@
+import { randomUUID } from 'node:crypto';
+
 import { logger } from '../lib/logger';
+import { findLiveSessionIds } from '../lib/session-policy';
+
+import type Redis from 'ioredis';
 
 // ─── Types ──────────────────────────────────────────────────────────
 
@@ -17,6 +22,8 @@ export type SSEEventType =
 
 interface SSEConnection {
   controller: ReadableStreamDefaultController;
+  /** The login session the stream was opened with; the stream must not outlive it. */
+  sessionId: string;
   createdAt: number;
 }
 
@@ -26,7 +33,13 @@ function isBackedUp(conn: SSEConnection): boolean {
   return desiredSize !== null && desiredSize <= 0;
 }
 
+/** Returns which of the given sessions may still be used. */
+type LiveSessionLookup = (sessionIds: string[]) => Promise<Set<string>>;
+
 // ─── Constants ──────────────────────────────────────────────────────
+
+/** Redis channel that carries events between API instances. */
+const FAN_OUT_CHANNEL = 'calley:sse';
 
 const HEARTBEAT_INTERVAL_MS = 30_000;
 const MAX_CONNECTIONS_PER_USER = 5;
@@ -59,15 +72,44 @@ export class SSEService {
   /** Heartbeat timer */
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor() {
+  /** Tells this instance's own messages apart from other instances' on the channel. */
+  private readonly instanceId = randomUUID();
+  private publisher: Redis | null = null;
+  private subscriber: Redis | null = null;
+
+  constructor(private readonly findLiveSessions?: LiveSessionLookup) {
     this.startHeartbeat();
+  }
+
+  /**
+   * Exchange events with other API instances, so a change made through one reaches
+   * tabs whose stream is held by another. Local delivery never depends on Redis.
+   */
+  async startFanOut(redis: Redis): Promise<void> {
+    const subscriber = redis.duplicate();
+    subscriber.on('error', (err) => logger.error({ err }, 'SSE fan-out connection error'));
+    subscriber.on('message', (_channel, message) => {
+      try {
+        const { origin, userId, eventType, data } = JSON.parse(message);
+        if (origin !== this.instanceId) this.deliver(userId, eventType, data);
+      } catch (err) {
+        logger.warn({ err }, 'Ignoring malformed SSE fan-out message');
+      }
+    });
+    this.publisher = redis;
+    this.subscriber = subscriber;
+    await subscriber.subscribe(FAN_OUT_CHANNEL);
   }
 
   /**
    * Add a new SSE connection for a user.
    * Enforces max connections per user; closes oldest on overflow.
    */
-  addConnection(userId: string, controller: ReadableStreamDefaultController): SSEConnection | null {
+  addConnection(
+    userId: string,
+    controller: ReadableStreamDefaultController,
+    sessionId: string,
+  ): SSEConnection | null {
     if (this.shuttingDown) return null;
     // Enforce global connection limit
     if (this.getConnectionCount() >= MAX_TOTAL_CONNECTIONS) {
@@ -98,6 +140,7 @@ export class SSEService {
 
     const connection: SSEConnection = {
       controller,
+      sessionId,
       createdAt: Date.now(),
     };
 
@@ -124,9 +167,38 @@ export class SSEService {
   }
 
   /**
-   * Emit an SSE event to all connections for a given user.
+   * Close a user's streams when the session behind them ends (logout, revocation,
+   * password change). The browser's automatic reconnect is then rejected with a 401.
+   */
+  disconnect(
+    userId: string,
+    { sessionId, exceptSessionId }: { sessionId?: string; exceptSessionId?: string } = {},
+  ): void {
+    for (const conn of [...(this.connections.get(userId) ?? [])]) {
+      if (sessionId !== undefined && conn.sessionId !== sessionId) continue;
+      if (conn.sessionId === exceptSessionId) continue;
+      this.closeConnection(userId, conn);
+    }
+  }
+
+  /**
+   * Emit an SSE event to all connections for a given user, on every instance.
    */
   emit(userId: string, eventType: SSEEventType, data: unknown): void {
+    this.deliver(userId, eventType, data);
+
+    // Skipped while Redis is down: queued events would arrive long after they matter.
+    if (this.publisher?.status === 'ready') {
+      this.publisher
+        .publish(
+          FAN_OUT_CHANNEL,
+          JSON.stringify({ origin: this.instanceId, userId, eventType, data }),
+        )
+        .catch((err) => logger.warn({ err }, 'Failed to publish SSE event to other instances'));
+    }
+  }
+
+  private deliver(userId: string, eventType: SSEEventType, data: unknown): void {
     const userConnections = this.connections.get(userId);
     if (!userConnections || userConnections.size === 0) return;
 
@@ -201,6 +273,7 @@ export class SSEService {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
+    this.subscriber?.disconnect();
 
     logger.info('All SSE connections closed');
   }
@@ -226,11 +299,32 @@ export class SSEService {
   }
 
   /**
+   * Close streams whose session has ended without this instance hearing about it:
+   * it expired, or was revoked through another instance.
+   */
+  private async closeEndedSessions(): Promise<void> {
+    if (!this.findLiveSessions || this.connections.size === 0) return;
+    const checked = [...this.connections].flatMap(([userId, conns]) =>
+      [...conns].map((conn) => ({ userId, conn })),
+    );
+    try {
+      const live = await this.findLiveSessions([...new Set(checked.map((c) => c.conn.sessionId))]);
+      for (const { userId, conn } of checked) {
+        if (!live.has(conn.sessionId)) this.closeConnection(userId, conn);
+      }
+    } catch (err) {
+      logger.warn({ err }, 'Could not re-check the sessions behind open streams');
+    }
+  }
+
+  /**
    * Send heartbeat comments to all connections every 30 seconds.
    * This keeps connections alive through proxies and load balancers.
    */
   private startHeartbeat(): void {
     this.heartbeatTimer = setInterval(() => {
+      void this.closeEndedSessions();
+
       const encoder = new TextEncoder();
       const heartbeat = encoder.encode(':heartbeat\n\n');
 
@@ -264,4 +358,4 @@ export class SSEService {
   }
 }
 
-export const sseService = new SSEService();
+export const sseService = new SSEService(findLiveSessionIds);

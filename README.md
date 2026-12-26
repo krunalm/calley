@@ -222,7 +222,6 @@ cp docker/.env.example docker/.env
 
 Edit `docker/.env` and fill in all required values:
 
-- Generate `SESSION_SECRET`: `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`
 - Generate VAPID keys: `npx web-push generate-vapid-keys`
 - Set strong passwords for `DB_PASSWORD` and `REDIS_PASSWORD`
 
@@ -237,6 +236,7 @@ This starts all services:
 
 - **nginx** — TLS-terminating reverse proxy (port 80 redirects to 443)
 - **web** — React frontend (served via nginx)
+- **migrate** — creates or updates the database schema, then exits; the API starts after it
 - **api** — Hono API server
 - **db** — PostgreSQL 16
 - **redis** — Redis 7
@@ -300,9 +300,8 @@ Redis data is non-critical and is reconstructable from PostgreSQL (reminder jobs
 | `PORT`                 | API server port                                                                   | `4000`                        |
 | `DATABASE_URL`         | PostgreSQL connection string                                                      | — (required)                  |
 | `DB_POOL_MAX`          | Max database pool connections                                                     | `20`                          |
-| `DB_QUERY_TIMEOUT`     | Query timeout in milliseconds                                                     | `30000`                       |
+| `DB_QUERY_TIMEOUT`     | Query timeout in seconds                                                          | `30`                          |
 | `REDIS_URL`            | Redis connection string                                                           | — (required)                  |
-| `SESSION_SECRET`       | Session signing secret (min 32 chars)                                             | — (required)                  |
 | `COOKIE_DOMAIN`        | Cookie domain                                                                     | `localhost`                   |
 | `CORS_ORIGIN`          | Allowed CORS origin (frontend URL; `*` rejected in production — see `lib/env.ts`) | — (required)                  |
 | `FRONTEND_URL`         | Base URL for links in password-reset and lockout emails                           | — (required)                  |
@@ -319,6 +318,7 @@ Redis data is non-critical and is reconstructable from PostgreSQL (reminder jobs
 | `VAPID_PUBLIC_KEY`     | Web Push VAPID public key                                                         | —                             |
 | `VAPID_SUBJECT`        | VAPID subject (mailto: URL)                                                       | —                             |
 | `RATE_LIMIT_ENABLED`   | Enable rate limiting                                                              | `true`                        |
+| `LOG_LEVEL`            | Pino log level                                                                    | `info`                        |
 | `SENTRY_DSN`           | Sentry error tracking DSN (optional)                                              | —                             |
 
 #### `TRUSTED_PROXIES` and rate limiting
@@ -339,7 +339,6 @@ appends the address it saw to — so a forged left-most entry can no longer pick
 `X-Forwarded-For: 1.2.3.4, 203.0.113.9` sent through the bundled nginx, the client is `203.0.113.9`.
 `TRUSTED_PROXIES` is unset by default and absent from `apps/api/.env.example` deliberately: it must
 be a conscious per-deployment decision.
-| `LOG_LEVEL` | Pino log level | `info` |
 
 ## CI/CD
 
@@ -347,7 +346,7 @@ GitHub Actions workflows are configured for:
 
 - **CI** (`.github/workflows/ci.yml`) — Runs on push to `main`/`staging` and all PRs. Steps: lint, type-check, unit tests, build, integration tests, E2E tests.
 - **Preview Deploys** (`.github/workflows/deploy-preview.yml`) — Deploys frontend preview to Vercel on PR open/update.
-- **Production Deploys** (`.github/workflows/deploy-production.yml`) — Deploys to Vercel (frontend) and Railway (API) on push to `main`, runs database migrations, and verifies health post-deploy.
+- **Production Deploys** (`.github/workflows/deploy-production.yml`) — On push to `main`, runs the CI workflow and, once it passes, applies database migrations, deploys to Vercel (frontend) and Railway (API), and verifies health.
 
 ### Required GitHub Actions Secrets
 

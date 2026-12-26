@@ -20,6 +20,7 @@ vi.mock('../../services/auth.service', () => {
     listOAuthAccounts: vi.fn(),
     unlinkOAuthAccount: vi.fn(),
     handleOAuthCallback: vi.fn(),
+    linkOAuthAccount: vi.fn(),
   };
   return { authService: mockAuthService };
 });
@@ -116,6 +117,7 @@ vi.mock('../../lib/redis', () => ({
 // Mock lucia
 vi.mock('../../lib/lucia', () => ({
   lucia: {
+    sessionCookieName: 'calley_session',
     createSession: vi.fn(),
     createBlankSessionCookie: vi.fn().mockReturnValue({
       serialize: () => 'session=; Max-Age=0',
@@ -192,6 +194,8 @@ vi.mock('../../services/push-subscription.service', () => ({
 
 import { app } from '../../app';
 import { AppError } from '../../lib/errors';
+import { googleOAuth } from '../../lib/oauth';
+import { validateSessionWithIdlePolicy } from '../../middleware/auth.middleware';
 import { authService } from '../../services/auth.service';
 
 // ─── Test Fixtures ──────────────────────────────────────────────────
@@ -357,6 +361,85 @@ describe('Auth Routes — API Integration', () => {
       // The callback the provider redirects to must sit under that path, or the
       // browser withholds the cookies the callback needs to verify state.
       expect(`${initiationPath}/callback`.startsWith(`${expectedPath}/`)).toBe(true);
+    });
+  });
+
+  describe('OAuth callback', () => {
+    const SESSION = 'calley_session=s1';
+
+    beforeEach(() => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () =>
+          Response.json({ sub: 'g-1', email: 'me@example.com', email_verified: true, name: 'Me' }),
+        ),
+      );
+      vi.mocked(googleOAuth.validateAuthorizationCode).mockResolvedValue({
+        accessToken: () => 'token',
+      } as never);
+      vi.mocked(authService.handleOAuthCallback).mockResolvedValue({
+        cookie: { serialize: () => 'calley_session=new' },
+      } as never);
+      vi.mocked(authService.linkOAuthAccount).mockResolvedValue(undefined);
+      vi.mocked(validateSessionWithIdlePolicy).mockResolvedValue({
+        session: { id: 's1', fresh: false },
+        user: { id: 'user-1' },
+      } as never);
+      return () => vi.unstubAllGlobals();
+    });
+
+    const callback = (query: string, cookie: string) =>
+      app.request(`/auth/oauth/google/callback?${query}`, { headers: { Cookie: cookie } });
+
+    // Regression: a leftover login cookie took precedence, so linking right after an
+    // abandoned login always failed.
+    it('links when the returned state is the link attempt’s, despite a stale login cookie', async () => {
+      const res = await callback(
+        'code=c&state=link-1',
+        `google_oauth_state=old; google_oauth_code_verifier=v0; google_link_state=link-1; google_link_code_verifier=v1; ${SESSION}`,
+      );
+
+      expect(res.headers.get('Location')).toContain('/settings/profile?oauth=linked');
+      expect(authService.linkOAuthAccount).toHaveBeenCalledWith(
+        'user-1',
+        'google',
+        expect.objectContaining({ email: 'me@example.com' }),
+      );
+      expect(authService.handleOAuthCallback).not.toHaveBeenCalled();
+      const cleared = res.headers.getSetCookie().join('\n');
+      expect(cleared).toMatch(/google_link_state=;.*Max-Age=0/);
+      expect(cleared).not.toContain('google_oauth_state=;');
+    });
+
+    it('signs in, clears its cookies and passes the browser timezone on', async () => {
+      const res = await callback(
+        'code=c&state=login-1',
+        'google_oauth_state=login-1; google_oauth_code_verifier=v; oauth_timezone=Asia%2FKolkata',
+      );
+
+      expect(res.headers.get('Location')).toContain('/calendar');
+      expect(authService.handleOAuthCallback).toHaveBeenCalledWith(
+        'google',
+        expect.objectContaining({ providerAccountId: 'g-1' }),
+        expect.anything(),
+        'Asia/Kolkata',
+      );
+      expect(res.headers.getSetCookie().join('\n')).toMatch(/google_oauth_state=;.*Max-Age=0/);
+    });
+
+    it('rejects a state that matches nothing', async () => {
+      const res = await callback('code=c&state=forged', 'google_oauth_state=login-1');
+      expect(res.headers.get('Location')).toContain('/login?error=oauth_failed');
+      expect(googleOAuth.validateAuthorizationCode).not.toHaveBeenCalled();
+    });
+
+    it('returns to the login page when the user declines', async () => {
+      const res = await callback(
+        'error=access_denied&state=login-1',
+        'google_oauth_state=login-1; google_oauth_code_verifier=v',
+      );
+      expect(res.status).toBe(302);
+      expect(res.headers.get('Location')).toContain('/login?error=oauth_failed');
     });
   });
 

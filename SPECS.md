@@ -376,15 +376,17 @@ Strict-Transport-Security: max-age=63072000; includeSubDomains; preload
 
 Implemented via Redis sliding window (`rate-limit.middleware.ts`):
 
-| Endpoint Group               | Limit         | Window     | Key        |
-| ---------------------------- | ------------- | ---------- | ---------- |
-| `POST /auth/login`           | 5 attempts    | 15 minutes | IP address |
-| `POST /auth/signup`          | 3 requests    | 1 hour     | IP address |
-| `POST /auth/forgot-password` | 3 requests    | 1 hour     | IP address |
-| `POST /auth/reset-password`  | 5 requests    | 1 hour     | IP + token |
-| General authenticated API    | 100 requests  | 1 minute   | User ID    |
-| SSE `/stream`                | 5 connections | per user   | User ID    |
-| Search `/search`             | 30 requests   | 1 minute   | User ID    |
+| Endpoint Group                    | Limit           | Window     | Key        |
+| --------------------------------- | --------------- | ---------- | ---------- |
+| `POST /auth/login`                | 5 attempts      | 15 minutes | IP address |
+| `POST /auth/signup`               | 3 requests      | 1 hour     | IP address |
+| `POST /auth/forgot-password`      | 3 requests      | 1 hour     | IP address |
+| `POST /auth/reset-password`       | 5 requests      | 1 hour     | IP + token |
+| Whole API                         | 100 requests    | 1 minute   | IP address |
+| Password change, account deletion | 5 attempts      | 15 minutes | User ID    |
+| Individual reads / writes         | 30–120 requests | 1 minute   | User ID    |
+| SSE `/stream`                     | 5 connections   | per user   | User ID    |
+| Search `/search`                  | 30 requests     | 1 minute   | User ID    |
 
 When rate limited, respond with `429 Too Many Requests` and `Retry-After` header.
 
@@ -398,8 +400,9 @@ When rate limited, respond with `429 Too Many Requests` and `Retry-After` header
   - Checked against list of 100,000 breached passwords (via `zxcvbn` strength estimator on frontend + backend).
   - No periodic forced rotation.
 - **Session management**:
-  - Session token: 256-bit cryptographically random, stored in PostgreSQL.
-  - Session lifetime: 30 days (absolute), 7 days (idle timeout).
+  - Session token: cryptographically random, stored in PostgreSQL. Nothing is signed, so there is no session secret to configure.
+  - Session lifetime: ended after 7 days without use, and 90 days after login however active. The cookie itself lasts 30 days and is renewed on use.
+  - Live-update streams end with the session that opened them.
   - Session rotation: Generate new session token on login success.
   - Concurrent sessions: Allowed (max 10 per user), viewable in settings.
   - Session revocation: Logout invalidates current session; "Sign out all devices" option available.
@@ -1903,7 +1906,6 @@ DB_POOL_MAX=20                                      # max pool connections
 REDIS_URL=redis://:password@localhost:6379
 
 # Auth
-SESSION_SECRET=                                     # min 32 chars, cryptographically random
 COOKIE_DOMAIN=localhost                             # .calley.app in production
 
 # OAuth — Google

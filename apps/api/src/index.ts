@@ -6,7 +6,7 @@ import { initializeJobProcessing } from './jobs';
 import { validateEnv } from './lib/env';
 import { logger } from './lib/logger';
 import { closeQueues } from './lib/queue';
-import { connectRedis, disconnectRedis } from './lib/redis';
+import { connectRedis, disconnectRedis, redis } from './lib/redis';
 import { createBodyLimitingServer } from './lib/request-body-guard';
 import { sseService } from './services/sse.service';
 
@@ -23,19 +23,12 @@ async function start() {
   try {
     await connectRedis();
   } catch {
-    logger.warn('Redis not available — rate limiting and reminders will be disabled');
+    logger.warn('Redis not available — rate limiting and reminders are degraded until it returns');
   }
 
   if (shuttingDown) return;
 
-  // Initialize BullMQ workers and re-enqueue missed reminders
-  try {
-    await initializeJobProcessing();
-  } catch (err) {
-    logger.warn({ err }, 'Failed to initialize job processing — reminders will be disabled');
-  }
-
-  // A termination signal may arrive while startup awaits the queue or database.
+  // A termination signal may arrive while startup awaits Redis.
   if (shuttingDown) return;
   server = serve(
     {
@@ -49,6 +42,15 @@ async function start() {
       logger.info({ port: info.port }, 'Calley API running');
     },
   );
+
+  // In the background: while Redis is down these stay pending until it returns, and the
+  // API must serve requests in the meantime. /health/ready reports Redis itself.
+  initializeJobProcessing().catch((err) => {
+    logger.error({ err }, 'Failed to initialize job processing — reminders are disabled');
+  });
+  sseService.startFanOut(redis).catch((err) => {
+    logger.warn({ err }, 'Live updates will not reach clients of other API instances');
+  });
 }
 
 let shuttingDown = false;

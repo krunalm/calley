@@ -11,6 +11,7 @@ import {
   loginSchema,
   resetPasswordSchema,
   signupSchema,
+  timezoneSchema,
   updateProfileSchema,
 } from '@calley/shared';
 
@@ -178,9 +179,23 @@ auth.patch(
   },
 );
 
+/**
+ * These two check the password of a session that is already signed in, so a stolen
+ * session could otherwise be used to guess it without the login limits applying.
+ */
+const passwordCheckLimit = (keyPrefix: string) =>
+  rateLimit({
+    limit: 5,
+    windowSeconds: 900,
+    keyPrefix,
+    failClosed: true,
+    keyFn: (c) => c.get('userId'),
+  });
+
 auth.patch(
   '/auth/me/password',
   authMiddleware,
+  passwordCheckLimit('auth:change-password'),
   doubleSubmitCsrf,
   validate('json', changePasswordSchema),
   async (c) => {
@@ -198,6 +213,7 @@ auth.patch(
 auth.delete(
   '/auth/me',
   authMiddleware,
+  passwordCheckLimit('auth:delete-account'),
   doubleSubmitCsrf,
   validate('json', deleteAccountSchema),
   async (c) => {
@@ -206,9 +222,13 @@ auth.delete(
     const userAgent = c.req.header('user-agent') ?? null;
     const ipAddress = getIpAddress(c);
 
-    await authService.deleteAccount(userId, data, { userAgent, ipAddress });
+    await authService.deleteAccount(userId, data, {
+      userAgent,
+      ipAddress,
+      sessionCreatedAt: c.get('session')?.createdAt,
+    });
 
-    const blankCookie = (await import('../lib/lucia')).lucia.createBlankSessionCookie();
+    const blankCookie = lucia.createBlankSessionCookie();
     c.header('Set-Cookie', blankCookie.serialize(), { append: true });
 
     // Clear the CSRF cookie
@@ -299,18 +319,18 @@ const OAUTH_STATE_COOKIE_MAX_AGE = 10 * 60; // 10 minutes
 const FRONTEND_URL = process.env.CORS_ORIGIN || 'http://localhost:5173';
 
 /**
- * Zod schema for OAuth callback query parameters.
- * Both Google and GitHub return `code` and `state` on successful authorization.
+ * Query parameters of an OAuth callback: `code` and `state` on success, `error` and
+ * `state` when the user declines. The browser is navigating here, so anything unusable
+ * has to end in a redirect rather than a JSON validation error.
  */
 const oauthCallbackQuerySchema = z.object({
-  code: z.string().min(1, 'Authorization code is required').max(2048),
-  state: z.string().min(1, 'State parameter is required').max(512),
+  code: z.string().max(2048).optional(),
+  state: z.string().max(512).optional(),
+  error: z.string().max(512).optional(),
 });
 
-/**
- * Helper to set short-lived OAuth cookies for state and code verifier.
- * Cookies are HttpOnly, scoped to the OAuth callback path, and expire after 10 minutes.
- */
+const oauthStartQuerySchema = z.object({ timezone: timezoneSchema.optional().catch(undefined) });
+
 /**
  * Path to scope the OAuth state and PKCE cookies to, derived from the request
  * that is setting them.
@@ -341,7 +361,7 @@ function setOAuthCookie(c: Context, name: string, value: string): void {
   });
 }
 
-// ─── Google OAuth ─────────────────────────────────────────────────────
+// ─── Provider profiles ────────────────────────────────────────────────
 
 /** Normalized OAuth identity shared by the login and link flows. */
 interface OAuthIdentity {
@@ -460,70 +480,69 @@ async function requireLinkSession(c: Context): Promise<{ userId: string } | null
   return { userId: validated.user.id };
 }
 
-/**
- * GET /auth/oauth/google
- * Initiates Google OAuth flow.
- * Generates state + PKCE code verifier, stores in cookies, redirects to Google.
- *
- * Rate limited: 10 initiations per 15 minutes per IP to prevent abuse.
- */
-auth.get(
-  '/auth/oauth/google',
-  rateLimit({ limit: 10, windowSeconds: 900, keyPrefix: 'auth:oauth:google' }),
-  async (c) => {
-    if (!isGoogleOAuthConfigured) {
-      throw new AppError(503, 'INTERNAL_ERROR', 'Google login is not configured');
-    }
+// ─── OAuth flows ──────────────────────────────────────────────────────
 
-    const state = generateState();
-    const codeVerifier = generateCodeVerifier();
+type OAuthProvider = 'google' | 'github';
+type OAuthFlow = 'login' | 'link';
 
-    const url = googleOAuth.createAuthorizationURL(state, codeVerifier, [
-      'openid',
-      'profile',
-      'email',
-    ]);
+interface ProviderConfig {
+  label: string;
+  isConfigured: boolean;
+  /** Whether the provider's flow carries a PKCE code verifier. */
+  usesPkce: boolean;
+  authorizationUrl(state: string, codeVerifier: string): URL;
+  fetchIdentity(code: string, codeVerifier: string): Promise<OAuthIdentity | null>;
+}
 
-    setOAuthCookie(c, 'google_oauth_state', state);
-    setOAuthCookie(c, 'google_oauth_code_verifier', codeVerifier);
-
-    return c.redirect(url.toString());
+const OAUTH_PROVIDERS: Record<OAuthProvider, ProviderConfig> = {
+  google: {
+    label: 'Google',
+    isConfigured: isGoogleOAuthConfigured,
+    usesPkce: true,
+    authorizationUrl: (state, codeVerifier) =>
+      googleOAuth.createAuthorizationURL(state, codeVerifier, ['openid', 'profile', 'email']),
+    fetchIdentity: async (code, codeVerifier) => {
+      const tokens = await googleOAuth.validateAuthorizationCode(code, codeVerifier);
+      return fetchGoogleProfile(tokens.accessToken());
+    },
   },
-);
+  github: {
+    label: 'GitHub',
+    isConfigured: isGithubOAuthConfigured,
+    usesPkce: false,
+    authorizationUrl: (state) => githubOAuth.createAuthorizationURL(state, ['user:email']),
+    fetchIdentity: async (code) => {
+      const tokens = await githubOAuth.validateAuthorizationCode(code);
+      return fetchGithubProfile(tokens.accessToken());
+    },
+  },
+};
 
 /**
- * GET /auth/oauth/google/link
- * Initiates Google OAuth for an already signed-in user who wants to link
- * Google to their account (Settings → Profile → Linked accounts).
- *
- * The flow reuses the provider callback but with its own state cookies, so the
- * callback can tell a link attempt from a login. The session must already
- * exist — this route never creates or merges accounts.
+ * Login and linking share one callback, so deployments register a single redirect URI.
+ * Each keeps its own cookies; the callback tells them apart by which stored state the
+ * provider handed back.
  */
-auth.get(
-  '/auth/oauth/google/link',
-  rateLimit({ limit: 10, windowSeconds: 900, keyPrefix: 'auth:oauth:google:link' }),
-  authMiddleware,
-  async (c) => {
-    if (!isGoogleOAuthConfigured) {
-      throw new AppError(503, 'INTERNAL_ERROR', 'Google login is not configured');
-    }
+const stateCookie = (provider: OAuthProvider, flow: OAuthFlow) =>
+  `${provider}_${flow === 'login' ? 'oauth' : 'link'}_state`;
+const verifierCookie = (provider: OAuthProvider, flow: OAuthFlow) =>
+  `${provider}_${flow === 'login' ? 'oauth' : 'link'}_code_verifier`;
+const TIMEZONE_COOKIE = 'oauth_timezone';
 
-    const state = generateState();
-    const codeVerifier = generateCodeVerifier();
+function startOAuth(c: Context, provider: OAuthProvider, flow: OAuthFlow) {
+  const config = OAUTH_PROVIDERS[provider];
+  if (!config.isConfigured) {
+    throw new AppError(503, 'INTERNAL_ERROR', `${config.label} login is not configured`);
+  }
 
-    const url = googleOAuth.createAuthorizationURL(state, codeVerifier, [
-      'openid',
-      'profile',
-      'email',
-    ]);
+  const state = generateState();
+  const codeVerifier = config.usesPkce ? generateCodeVerifier() : '';
 
-    setOAuthCookie(c, 'google_link_state', state);
-    setOAuthCookie(c, 'google_link_code_verifier', codeVerifier);
+  setOAuthCookie(c, stateCookie(provider, flow), state);
+  if (config.usesPkce) setOAuthCookie(c, verifierCookie(provider, flow), codeVerifier);
 
-    return c.redirect(url.toString());
-  },
-);
+  return c.redirect(config.authorizationUrl(state, codeVerifier).toString());
+}
 
 /** Settings page that link callbacks redirect back to. */
 const PROFILE_SETTINGS_URL = `${FRONTEND_URL}/settings/profile`;
@@ -538,297 +557,130 @@ function oauthLoginErrorRedirect(err: AppError): string {
 }
 
 /**
- * GET /auth/oauth/google/callback
- * Handles Google OAuth callback.
- * Verifies state, exchanges code for tokens, fetches profile, creates/links account.
+ * Handles the provider's redirect back, for login and for linking.
  *
  * CSRF: Standard double-submit CSRF is not used here because OAuth callbacks are
  * browser-initiated redirects from the provider (no custom headers possible).
  * Instead, CSRF is mitigated via the `state` parameter — a cryptographically random
  * value generated by `generateState()`, stored in an HttpOnly SameSite=Lax cookie,
- * and verified against the query parameter returned by Google. This is the
+ * and verified against the query parameter returned by the provider. This is the
  * OAuth 2.0-standard CSRF protection mechanism (RFC 6749 §10.12).
- *
- * Rate limited: 10 callbacks per 15 minutes per IP.
  */
-auth.get(
-  '/auth/oauth/google/callback',
-  rateLimit({ limit: 10, windowSeconds: 900, keyPrefix: 'auth:oauth:google:cb' }),
-  validate('query', oauthCallbackQuerySchema),
-  async (c) => {
-    const { code, state } = c.get('validatedQuery') as z.infer<typeof oauthCallbackQuerySchema>;
+async function finishOAuth(c: Context, provider: OAuthProvider) {
+  const { label, usesPkce, fetchIdentity } = OAUTH_PROVIDERS[provider];
+  const { code, state } = c.get('validatedQuery') as z.infer<typeof oauthCallbackQuerySchema>;
+  const timezone = timezoneSchema.safeParse(getCookie(c, TIMEZONE_COOKIE)).data;
 
-    // Link mode: the browser came from Settings with link-specific state
-    // cookies. Handle it before the login flow — the two share this endpoint so
-    // deployments need only one registered redirect URI. A stale link cookie
-    // (they expire in 10 minutes) must not hijack a fresh login, so the login
-    // state cookie wins whenever both are present.
-    const linkState = getCookie(c, 'google_link_state');
-    const linkVerifier = getCookie(c, 'google_link_code_verifier');
-    const loginState = getCookie(c, 'google_oauth_state');
-    if ((linkState !== undefined || linkVerifier !== undefined) && loginState === undefined) {
-      return handleGoogleLink(c, code, state, linkState, linkVerifier);
-    }
+  const attempts = (['login', 'link'] as const).map((flow) => ({
+    flow,
+    state: getCookie(c, stateCookie(provider, flow)),
+    codeVerifier: getCookie(c, verifierCookie(provider, flow)) ?? '',
+  }));
+  const attempt = attempts.find((a) => a.state !== undefined && a.state === state);
 
-    const storedState = loginState;
-    const storedCodeVerifier = getCookie(c, 'google_oauth_code_verifier');
-
-    // Verify OAuth state cookie matches the state returned by the provider
-    if (!storedState || !storedCodeVerifier || state !== storedState) {
-      logger.warn({ storedState: !!storedState }, 'Google OAuth: state mismatch');
-      return c.redirect(`${FRONTEND_URL}/login?error=oauth_failed`);
-    }
-
-    try {
-      // Exchange code for tokens
-      const tokens = await googleOAuth.validateAuthorizationCode(code, storedCodeVerifier);
-
-      const profile = await fetchGoogleProfile(tokens.accessToken());
-      if (!profile) {
-        return c.redirect(`${FRONTEND_URL}/login?error=oauth_failed`);
-      }
-
-      const userAgent = c.req.header('user-agent') ?? null;
-      const ipAddress = getIpAddress(c);
-
-      const { cookie } = await authService.handleOAuthCallback('google', profile, {
-        userAgent,
-        ipAddress,
-      });
-
-      c.header('Set-Cookie', cookie.serialize(), { append: true });
-
-      // Set CSRF cookie for subsequent requests
-      const csrfToken = generateCsrfToken();
-      setCsrfCookie(c, csrfToken);
-
-      return c.redirect(`${FRONTEND_URL}/calendar`);
-    } catch (err) {
-      if (err instanceof AppError) {
-        logger.warn({ code: err.code, message: err.message }, 'Google OAuth: handled error');
-        return c.redirect(oauthLoginErrorRedirect(err));
-      }
-      logger.error({ err }, 'Google OAuth: unexpected error during callback');
-      return c.redirect(`${FRONTEND_URL}/login?error=oauth_failed`);
-    }
-  },
-);
-
-/**
- * Google callback in link mode: exchange the code, require a verified email,
- * and attach the provider identity to the signed-in user's account.
- */
-async function handleGoogleLink(
-  c: Context,
-  code: string,
-  state: string,
-  storedState: string | undefined,
-  storedVerifier: string | undefined,
-) {
-  const cookiePath = oauthCookiePath(c);
-  deleteCookie(c, 'google_link_state', { path: cookiePath });
-  deleteCookie(c, 'google_link_code_verifier', { path: cookiePath });
-
-  if (!storedState || !storedVerifier || state !== storedState) {
-    logger.warn({ storedState: !!storedState }, 'Google OAuth link: state mismatch');
-    return c.redirect(`${PROFILE_SETTINGS_URL}?oauth=failed`);
+  // A state is good for one callback, whatever comes of it. Only this attempt's cookies
+  // go: the other flow may still be open in another tab.
+  if (attempt) {
+    const path = oauthCookiePath(c);
+    deleteCookie(c, stateCookie(provider, attempt.flow), { path });
+    if (usesPkce) deleteCookie(c, verifierCookie(provider, attempt.flow), { path });
+    deleteCookie(c, TIMEZONE_COOKIE, { path });
   }
 
-  const linkSession = await requireLinkSession(c);
-  if (!linkSession) {
+  if (!attempt) {
+    logger.warn({ provider }, 'OAuth: state mismatch');
+    // With no login pending, this was a link attempt started from Settings.
+    const wasLinking = !attempts[0].state && attempts[1].state;
+    return c.redirect(
+      wasLinking
+        ? `${PROFILE_SETTINGS_URL}?oauth=failed`
+        : `${FRONTEND_URL}/login?error=oauth_failed`,
+    );
+  }
+
+  const failed =
+    attempt.flow === 'link'
+      ? `${PROFILE_SETTINGS_URL}?oauth=failed`
+      : `${FRONTEND_URL}/login?error=oauth_failed`;
+
+  // The user declined, or the provider reported an error.
+  if (!code || (usesPkce && !attempt.codeVerifier)) return c.redirect(failed);
+
+  // Linking attaches the identity to whoever is holding the browser, so it needs a
+  // live session before the code is spent.
+  const linkSession = attempt.flow === 'link' ? await requireLinkSession(c) : null;
+  if (attempt.flow === 'link' && !linkSession) {
     return c.redirect(`${FRONTEND_URL}/login?error=oauth_link_failed`);
   }
 
   try {
-    const tokens = await googleOAuth.validateAuthorizationCode(code, storedVerifier);
-    const profile = await fetchGoogleProfile(tokens.accessToken());
+    const identity = await fetchIdentity(code, attempt.codeVerifier);
+    if (!identity) return c.redirect(failed);
 
-    if (!profile) return c.redirect(`${PROFILE_SETTINGS_URL}?oauth=failed`);
-    if (!profile.email) return c.redirect(`${PROFILE_SETTINGS_URL}?oauth=no_email`);
+    if (linkSession) {
+      if (!identity.email) return c.redirect(`${PROFILE_SETTINGS_URL}?oauth=no_email`);
+      await authService.linkOAuthAccount(linkSession.userId, provider, {
+        ...identity,
+        email: identity.email,
+      });
+      return c.redirect(`${PROFILE_SETTINGS_URL}?oauth=linked`);
+    }
 
-    await authService.linkOAuthAccount(linkSession.userId, 'google', {
-      providerAccountId: profile.providerAccountId,
-      email: profile.email,
-      name: profile.name,
-      avatarUrl: profile.avatarUrl,
-    });
+    const { cookie } = await authService.handleOAuthCallback(
+      provider,
+      identity,
+      { userAgent: c.req.header('user-agent') ?? null, ipAddress: getIpAddress(c) },
+      timezone,
+    );
 
-    return c.redirect(`${PROFILE_SETTINGS_URL}?oauth=linked`);
+    c.header('Set-Cookie', cookie.serialize(), { append: true });
+    setCsrfCookie(c, generateCsrfToken());
+    return c.redirect(`${FRONTEND_URL}/calendar`);
   } catch (err) {
     if (err instanceof AppError) {
-      logger.warn({ code: err.code, message: err.message }, 'Google OAuth link: handled error');
-      return c.redirect(`${PROFILE_SETTINGS_URL}?oauth=link_failed`);
+      logger.warn({ provider, code: err.code, message: err.message }, 'OAuth: handled error');
+      return c.redirect(
+        linkSession ? `${PROFILE_SETTINGS_URL}?oauth=link_failed` : oauthLoginErrorRedirect(err),
+      );
     }
-    logger.error({ err }, 'Google OAuth link: unexpected error');
-    return c.redirect(`${PROFILE_SETTINGS_URL}?oauth=failed`);
+    logger.error({ err, provider }, `${label} OAuth: unexpected error during callback`);
+    return c.redirect(failed);
   }
 }
 
-// ─── GitHub OAuth ─────────────────────────────────────────────────────
+for (const provider of ['google', 'github'] as const) {
+  const limit = (suffix: string) =>
+    rateLimit({ limit: 10, windowSeconds: 900, keyPrefix: `auth:oauth:${provider}${suffix}` });
 
-/**
- * GET /auth/oauth/github
- * Initiates GitHub OAuth flow.
- * Generates state, stores in cookie, redirects to GitHub.
- *
- * Rate limited: 10 initiations per 15 minutes per IP.
- */
-auth.get(
-  '/auth/oauth/github',
-  rateLimit({ limit: 10, windowSeconds: 900, keyPrefix: 'auth:oauth:github' }),
-  async (c) => {
-    if (!isGithubOAuthConfigured) {
-      throw new AppError(503, 'INTERNAL_ERROR', 'GitHub login is not configured');
-    }
+  /**
+   * GET /auth/oauth/:provider — start signing in. `?timezone=` seeds the profile of an
+   * account created by this sign-in.
+   */
+  auth.get(
+    `/auth/oauth/${provider}`,
+    limit(''),
+    validate('query', oauthStartQuerySchema),
+    async (c) => {
+      const { timezone } = c.get('validatedQuery') as z.infer<typeof oauthStartQuerySchema>;
+      if (timezone) setOAuthCookie(c, TIMEZONE_COOKIE, timezone);
+      return startOAuth(c, provider, 'login');
+    },
+  );
 
-    const state = generateState();
+  /**
+   * GET /auth/oauth/:provider/link — attach the provider to the signed-in account
+   * (Settings → Profile → Linked accounts). Never creates or merges accounts.
+   */
+  auth.get(`/auth/oauth/${provider}/link`, limit(':link'), authMiddleware, async (c) =>
+    startOAuth(c, provider, 'link'),
+  );
 
-    const url = githubOAuth.createAuthorizationURL(state, ['user:email']);
-
-    setOAuthCookie(c, 'github_oauth_state', state);
-
-    return c.redirect(url.toString());
-  },
-);
-
-/**
- * GET /auth/oauth/github/link
- * Initiates GitHub OAuth for an already signed-in user who wants to link
- * GitHub to their account (Settings → Profile → Linked accounts).
- */
-auth.get(
-  '/auth/oauth/github/link',
-  rateLimit({ limit: 10, windowSeconds: 900, keyPrefix: 'auth:oauth:github:link' }),
-  authMiddleware,
-  async (c) => {
-    if (!isGithubOAuthConfigured) {
-      throw new AppError(503, 'INTERNAL_ERROR', 'GitHub login is not configured');
-    }
-
-    const state = generateState();
-
-    const url = githubOAuth.createAuthorizationURL(state, ['user:email']);
-
-    setOAuthCookie(c, 'github_link_state', state);
-
-    return c.redirect(url.toString());
-  },
-);
-
-/**
- * GET /auth/oauth/github/callback
- * Handles GitHub OAuth callback.
- * Verifies state, exchanges code for tokens, fetches profile + email, creates/links account.
- *
- * CSRF: Same as Google callback — the `state` parameter serves as the CSRF token.
- * See the Google callback comment for the full explanation (RFC 6749 §10.12).
- *
- * Rate limited: 10 callbacks per 15 minutes per IP.
- */
-auth.get(
-  '/auth/oauth/github/callback',
-  rateLimit({ limit: 10, windowSeconds: 900, keyPrefix: 'auth:oauth:github:cb' }),
-  validate('query', oauthCallbackQuerySchema),
-  async (c) => {
-    const { code, state } = c.get('validatedQuery') as z.infer<typeof oauthCallbackQuerySchema>;
-
-    // Link mode: same arrangement as the Google callback — the login state
-    // cookie wins over a stale link cookie.
-    const linkState = getCookie(c, 'github_link_state');
-    const loginState = getCookie(c, 'github_oauth_state');
-    if (linkState !== undefined && loginState === undefined) {
-      return handleGithubLink(c, code, state, linkState);
-    }
-
-    const storedState = loginState;
-
-    // Verify OAuth state cookie matches the state returned by the provider
-    if (!storedState || state !== storedState) {
-      logger.warn({ storedState: !!storedState }, 'GitHub OAuth: state mismatch');
-      return c.redirect(`${FRONTEND_URL}/login?error=oauth_failed`);
-    }
-
-    try {
-      // Exchange code for tokens
-      const tokens = await githubOAuth.validateAuthorizationCode(code);
-
-      const profile = await fetchGithubProfile(tokens.accessToken());
-      if (!profile) {
-        return c.redirect(`${FRONTEND_URL}/login?error=oauth_failed`);
-      }
-
-      const userAgent = c.req.header('user-agent') ?? null;
-      const ipAddress = getIpAddress(c);
-
-      const { cookie } = await authService.handleOAuthCallback('github', profile, {
-        userAgent,
-        ipAddress,
-      });
-
-      c.header('Set-Cookie', cookie.serialize(), { append: true });
-
-      // Set CSRF cookie for subsequent requests
-      const csrfToken = generateCsrfToken();
-      setCsrfCookie(c, csrfToken);
-
-      return c.redirect(`${FRONTEND_URL}/calendar`);
-    } catch (err) {
-      if (err instanceof AppError) {
-        logger.warn({ code: err.code, message: err.message }, 'GitHub OAuth: handled error');
-        return c.redirect(oauthLoginErrorRedirect(err));
-      }
-      logger.error({ err }, 'GitHub OAuth: unexpected error during callback');
-      return c.redirect(`${FRONTEND_URL}/login?error=oauth_failed`);
-    }
-  },
-);
-
-/**
- * GitHub callback in link mode: exchange the code, require a verified email,
- * and attach the provider identity to the signed-in user's account.
- */
-async function handleGithubLink(
-  c: Context,
-  code: string,
-  state: string,
-  storedState: string | undefined,
-) {
-  const cookiePath = oauthCookiePath(c);
-  deleteCookie(c, 'github_link_state', { path: cookiePath });
-
-  if (!storedState || state !== storedState) {
-    logger.warn({ storedState: !!storedState }, 'GitHub OAuth link: state mismatch');
-    return c.redirect(`${PROFILE_SETTINGS_URL}?oauth=failed`);
-  }
-
-  const linkSession = await requireLinkSession(c);
-  if (!linkSession) {
-    return c.redirect(`${FRONTEND_URL}/login?error=oauth_link_failed`);
-  }
-
-  try {
-    const tokens = await githubOAuth.validateAuthorizationCode(code);
-    const profile = await fetchGithubProfile(tokens.accessToken());
-
-    if (!profile) return c.redirect(`${PROFILE_SETTINGS_URL}?oauth=failed`);
-    if (!profile.email) return c.redirect(`${PROFILE_SETTINGS_URL}?oauth=no_email`);
-
-    await authService.linkOAuthAccount(linkSession.userId, 'github', {
-      providerAccountId: profile.providerAccountId,
-      email: profile.email,
-      name: profile.name,
-      avatarUrl: profile.avatarUrl,
-    });
-
-    return c.redirect(`${PROFILE_SETTINGS_URL}?oauth=linked`);
-  } catch (err) {
-    if (err instanceof AppError) {
-      logger.warn({ code: err.code, message: err.message }, 'GitHub OAuth link: handled error');
-      return c.redirect(`${PROFILE_SETTINGS_URL}?oauth=link_failed`);
-    }
-    logger.error({ err }, 'GitHub OAuth link: unexpected error');
-    return c.redirect(`${PROFILE_SETTINGS_URL}?oauth=failed`);
-  }
+  auth.get(
+    `/auth/oauth/${provider}/callback`,
+    limit(':cb'),
+    validate('query', oauthCallbackQuerySchema),
+    async (c) => finishOAuth(c, provider),
+  );
 }
 
 export default auth;

@@ -103,16 +103,21 @@ export function registerWorker(worker: Worker): void {
   workers.push(worker);
 }
 
+/** Leaves room for the rest of the shutdown inside its 30 s limit. */
+const CLOSE_TIMEOUT_MS = 10_000;
+
 // ─── Lifecycle ─────────────────────────────────────────────────────
 
 export async function closeQueues(): Promise<void> {
   logger.info('Closing BullMQ workers and queues...');
 
-  // Close workers first (stop processing)
-  await Promise.all(workers.map((w) => w.close()));
-
-  // Then close queues
-  await Promise.all([reminderQueue.close(), cleanupQueue.close()]);
+  // Workers first, so jobs in progress can finish. Bounded: with Redis down, close()
+  // waits for a connection that is not coming and holds up the exit.
+  await withQueueTimeout(Promise.all(workers.map((w) => w.close())), CLOSE_TIMEOUT_MS);
+  await withQueueTimeout(
+    Promise.all([reminderQueue.close(), cleanupQueue.close()]),
+    CLOSE_TIMEOUT_MS,
+  );
 
   logger.info('BullMQ shutdown complete');
 }

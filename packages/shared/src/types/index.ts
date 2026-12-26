@@ -72,6 +72,8 @@ export interface User {
   timezone: string;
   weekStart: 0 | 1;
   timeFormat: '12h' | '24h';
+  /** False for accounts that only sign in through an OAuth provider. */
+  hasPassword: boolean;
   createdAt: string;
   updatedAt: string;
 }

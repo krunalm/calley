@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 // ─── Mock modules before importing the service ──────────────────────
 
@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../../db', () => {
   const mockDb = {
     query: {
+      users: { findFirst: vi.fn() },
       tasks: {
         findFirst: vi.fn(),
         findMany: vi.fn(),
@@ -34,46 +35,15 @@ vi.mock('../../lib/logger', () => ({
   },
 }));
 
-// Mock queue
-vi.mock('../../lib/queue', () => ({
-  reminderQueue: {
-    add: vi.fn(),
-  },
-}));
-
 // Mock reminder service
 vi.mock('../reminder.service', () => ({
   reminderService: {
     resyncItemReminders: vi.fn().mockResolvedValue(undefined),
+    insertInlineReminder: vi.fn().mockResolvedValue({ id: 'reminder' }),
+    scheduleReminder: vi.fn().mockResolvedValue(undefined),
+    copyReminders: vi.fn().mockResolvedValue(undefined),
   },
 }));
-
-// Mock recurrence service
-vi.mock('../recurrence.service', () => {
-  const terminateSeriesAt = (rrule: string, splitDate: Date) => {
-    const untilDate = new Date(splitDate.getTime() - 1);
-    const untilStr = untilDate
-      .toISOString()
-      .replace(/[-:]/g, '')
-      .replace(/\.\d{3}/, '');
-    let updated = rrule;
-    updated = updated.replace(/;?(UNTIL|COUNT)=[^;]*/g, '');
-    updated += `;UNTIL=${untilStr}`;
-    return updated;
-  };
-  return {
-    recurrenceService: {
-      validateRrule: vi.fn(),
-      // Passthrough by default: tests that care about expansion override it.
-      expandRecurringTasks: vi.fn((tasks: unknown[]) => tasks),
-      terminateSeriesAt: vi.fn(terminateSeriesAt),
-      splitSeriesAt: vi.fn((rrule: string, _dtstart: Date, splitDate: Date) => ({
-        head: terminateSeriesAt(rrule, splitDate),
-        tail: rrule,
-      })),
-    },
-  };
-});
 
 // Mock SSE service
 vi.mock('../sse.service', () => ({
@@ -86,11 +56,10 @@ import { PgDialect } from 'drizzle-orm/pg-core';
 
 import { db } from '../../db';
 import { AppError } from '../../lib/errors';
-import { reminderQueue } from '../../lib/queue';
-import { recurrenceService } from '../recurrence.service';
 import { reminderService } from '../reminder.service';
 import { sseService } from '../sse.service';
 import { TaskService } from '../task.service';
+import { mockTransactions } from './fake-tx';
 
 // ─── Test Fixtures ──────────────────────────────────────────────────
 
@@ -165,13 +134,33 @@ function mockUpdateChain(result: unknown[]) {
   return chain;
 }
 
+function mockInsertChain(result: unknown[]) {
+  const chain = {
+    values: vi.fn().mockReturnThis(),
+    returning: vi.fn().mockResolvedValue(result),
+  };
+  (db.insert as ReturnType<typeof vi.fn>).mockReturnValue(chain);
+  return chain;
+}
+
+/** A series whose occurrences have not been edited: found, locked, no exception row. */
+function mockSeries(row: unknown) {
+  vi.mocked(db.query.tasks.findFirst)
+    .mockResolvedValueOnce(row as never)
+    .mockResolvedValueOnce(row as never)
+    .mockResolvedValue(undefined);
+}
+
 // ─── Tests ──────────────────────────────────────────────────────────
 
 describe('TaskService', () => {
   let service: TaskService;
 
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
+    mockTransactions(db, () => vi.mocked(db.query.tasks.findFirst)() as Promise<unknown>);
+    vi.mocked(db.query.tasks.findMany).mockResolvedValue([]);
+    vi.mocked(reminderService.insertInlineReminder).mockResolvedValue({ id: 'reminder' } as never);
     service = new TaskService();
   });
 
@@ -290,71 +279,22 @@ describe('TaskService', () => {
         reminder: { minutesBefore: 15, method: 'push' },
       });
 
-      // tx.insert called twice inside the transaction: once for task, once for reminder
-      expect(db.transaction).toHaveBeenCalled();
-      expect(tx.insert).toHaveBeenCalledTimes(2);
-    });
-
-    it('should enqueue BullMQ job when reminder is created', async () => {
-      const taskRow = makeTaskRow({ dueAt: new Date('2026-03-15T10:00:00Z') });
-      const reminderRow = {
-        id: 'reminder1234567890123456789',
-        method: 'push',
-        triggerAt: new Date('2026-03-15T09:45:00Z'),
-      };
-      (db.query.calendarCategories.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(
-        makeCategory(),
+      expect(tx.insert).toHaveBeenCalledTimes(1);
+      expect(reminderService.insertInlineReminder).toHaveBeenCalledWith(
+        tx,
+        TEST_USER_ID,
+        'task',
+        TEST_TASK_ID,
+        expect.objectContaining({ start: new Date('2026-03-15T10:00:00Z') }),
+        { minutesBefore: 15, method: 'push' },
       );
-
-      // Setup transaction that returns both task and reminder
-      const txSelectChain = {
-        from: vi.fn().mockReturnThis(),
-        where: vi.fn().mockResolvedValue([{ maxSort: 0 }]),
-      };
-      const txInsertChain1 = {
-        values: vi.fn().mockReturnThis(),
-        returning: vi.fn().mockResolvedValue([taskRow]),
-      };
-      const txInsertChain2 = {
-        values: vi.fn().mockReturnThis(),
-        returning: vi.fn().mockResolvedValue([reminderRow]),
-      };
-      const tx = {
-        select: vi.fn().mockReturnValue(txSelectChain),
-        insert: vi.fn().mockReturnValueOnce(txInsertChain1).mockReturnValueOnce(txInsertChain2),
-      };
-      (db.transaction as ReturnType<typeof vi.fn>).mockImplementation(async (fn) => fn(tx));
-
-      await service.createTask(TEST_USER_ID, {
-        title: 'Test Task',
-        categoryId: TEST_CATEGORY_ID,
-        priority: 'none',
-        dueAt: '2026-03-15T10:00:00Z',
-        reminder: { minutesBefore: 15, method: 'push' },
-      });
-
-      expect(reminderQueue.add).toHaveBeenCalledWith(
-        'send-reminder',
-        expect.objectContaining({
-          reminderId: 'reminder1234567890123456789',
-          userId: TEST_USER_ID,
-          itemType: 'task',
-          itemId: TEST_TASK_ID,
-          method: 'push',
-        }),
-        expect.objectContaining({
-          jobId: 'reminder1234567890123456789',
-        }),
-      );
+      expect(reminderService.scheduleReminder).toHaveBeenCalled();
     });
 
     it('should reject invalid RRULE', async () => {
       (db.query.calendarCategories.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(
         makeCategory(),
       );
-      (recurrenceService.validateRrule as ReturnType<typeof vi.fn>).mockImplementation(() => {
-        throw new AppError(422, 'INVALID_RRULE', 'Invalid recurrence rule: missing FREQ');
-      });
 
       await expect(
         service.createTask(TEST_USER_ID, {
@@ -374,7 +314,6 @@ describe('TaskService', () => {
       (db.query.calendarCategories.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(
         makeCategory(),
       );
-      (recurrenceService.validateRrule as ReturnType<typeof vi.fn>).mockImplementation(() => {});
       mockTransactionForInsert([taskRow]);
 
       const result = await service.createTask(TEST_USER_ID, {
@@ -431,11 +370,10 @@ describe('TaskService', () => {
         TEST_USER_ID,
         'task',
         TEST_TASK_ID,
-        new Date('2026-03-20T09:00:00Z'),
       );
     });
 
-    it('should resync with a null reference time when the due date is cleared', async () => {
+    it('should resync reminders when the due date is cleared', async () => {
       const taskRow = makeTaskRow();
       const updatedRow = makeTaskRow({ dueAt: null });
       (db.query.tasks.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(taskRow);
@@ -447,7 +385,6 @@ describe('TaskService', () => {
         TEST_USER_ID,
         'task',
         TEST_TASK_ID,
-        null,
       );
     });
 
@@ -508,9 +445,6 @@ describe('TaskService', () => {
     it('should validate RRULE on update if provided', async () => {
       const taskRow = makeTaskRow();
       (db.query.tasks.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(taskRow);
-      (recurrenceService.validateRrule as ReturnType<typeof vi.fn>).mockImplementation(() => {
-        throw new AppError(422, 'INVALID_RRULE', 'Invalid recurrence rule');
-      });
 
       await expect(
         service.updateTask(TEST_USER_ID, TEST_TASK_ID, {
@@ -559,24 +493,9 @@ describe('TaskService', () => {
         originalDate: new Date('2026-03-20T10:00:00Z'),
         title: 'Exception Title',
       });
-      (db.query.tasks.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(recurringTask);
-
-      // Mock transaction for instance update
-      (db.transaction as ReturnType<typeof vi.fn>).mockImplementation(async (fn) => {
-        const txUpdateChain = {
-          set: vi.fn().mockReturnThis(),
-          where: vi.fn().mockResolvedValue([]),
-        };
-        const txInsertChain = {
-          values: vi.fn().mockReturnThis(),
-          returning: vi.fn().mockResolvedValue([exceptionRow]),
-        };
-        const tx = {
-          update: vi.fn().mockReturnValue(txUpdateChain),
-          insert: vi.fn().mockReturnValue(txInsertChain),
-        };
-        return fn(tx);
-      });
+      mockSeries(recurringTask);
+      const updateChain = mockUpdateChain([]);
+      const insertChain = mockInsertChain([exceptionRow]);
 
       const result = await service.updateTask(
         TEST_USER_ID,
@@ -586,6 +505,12 @@ describe('TaskService', () => {
         '2026-03-20T10:00:00Z',
       );
 
+      expect(updateChain.set).toHaveBeenCalledWith(
+        expect.objectContaining({ exDates: [new Date('2026-03-20T10:00:00Z')] }),
+      );
+      expect(insertChain.values).toHaveBeenCalledWith(
+        expect.objectContaining({ recurringTaskId: TEST_TASK_ID, title: 'Exception Title' }),
+      );
       expect(result.id).toBe('exception1234567890123456');
       expect(result.recurringTaskId).toBe(TEST_TASK_ID);
       expect(result.originalDate).toBe('2026-03-20T10:00:00.000Z');
@@ -616,24 +541,9 @@ describe('TaskService', () => {
         rrule: 'FREQ=DAILY',
         title: 'New Series Title',
       });
-      (db.query.tasks.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(recurringTask);
-
-      // Mock transaction for following update (update + insert)
-      (db.transaction as ReturnType<typeof vi.fn>).mockImplementation(async (fn) => {
-        const txUpdateChain = {
-          set: vi.fn().mockReturnThis(),
-          where: vi.fn().mockResolvedValue([]),
-        };
-        const txInsertChain = {
-          values: vi.fn().mockReturnThis(),
-          returning: vi.fn().mockResolvedValue([newSeriesRow]),
-        };
-        const tx = {
-          update: vi.fn().mockReturnValue(txUpdateChain),
-          insert: vi.fn().mockReturnValue(txInsertChain),
-        };
-        return fn(tx);
-      });
+      mockSeries(recurringTask);
+      const updateChain = mockUpdateChain([]);
+      const insertChain = mockInsertChain([newSeriesRow]);
 
       const result = await service.updateTask(
         TEST_USER_ID,
@@ -643,8 +553,13 @@ describe('TaskService', () => {
         '2026-03-20T10:00:00Z',
       );
 
+      expect(updateChain.set).toHaveBeenCalledWith(
+        expect.objectContaining({ rrule: 'FREQ=DAILY;UNTIL=20260319T235959Z' }),
+      );
+      expect(insertChain.values).toHaveBeenCalledWith(
+        expect.objectContaining({ title: 'New Series Title', rrule: 'FREQ=DAILY' }),
+      );
       expect(result.id).toBe('newseries12345678901234567');
-      expect(db.transaction).toHaveBeenCalled();
     });
 
     /**
@@ -662,27 +577,9 @@ describe('TaskService', () => {
         recurringTaskId: TEST_TASK_ID,
         originalDate: new Date('2026-03-20T10:00:00Z'),
       });
-      (db.query.tasks.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(recurringTask);
-
-      let insertedValues: Record<string, unknown> | undefined;
-      (db.transaction as ReturnType<typeof vi.fn>).mockImplementation(async (fn) => {
-        const txUpdateChain = {
-          set: vi.fn().mockReturnThis(),
-          where: vi.fn().mockResolvedValue([]),
-        };
-        const txInsertChain = {
-          values: vi.fn((values: Record<string, unknown>) => {
-            insertedValues = values;
-            return txInsertChain;
-          }),
-          returning: vi.fn().mockResolvedValue([exceptionRow]),
-        };
-        const tx = {
-          update: vi.fn().mockReturnValue(txUpdateChain),
-          insert: vi.fn().mockReturnValue(txInsertChain),
-        };
-        return fn(tx);
-      });
+      mockSeries(recurringTask);
+      mockUpdateChain([]);
+      const insertChain = mockInsertChain([exceptionRow]);
 
       await service.updateTask(
         TEST_USER_ID,
@@ -692,12 +589,14 @@ describe('TaskService', () => {
         '2026-03-20T10:00:00Z',
       );
 
-      expect((insertedValues as { dueAt?: Date }).dueAt).toEqual(new Date('2026-03-20T10:00:00Z'));
+      expect(insertChain.values).toHaveBeenCalledWith(
+        expect.objectContaining({ dueAt: new Date('2026-03-20T10:00:00Z') }),
+      );
     });
 
     it('starts the tail series at the split date and migrates its exceptions', async () => {
       const recurringTask = makeTaskRow({
-        rrule: 'FREQ=DAILY;COUNT=10',
+        rrule: 'FREQ=DAILY;COUNT=30',
         dueAt: new Date('2026-03-01T10:00:00Z'),
         exDates: [
           new Date('2026-03-05T10:00:00Z'), // before the split: stays on the head
@@ -708,31 +607,9 @@ describe('TaskService', () => {
         id: 'newseries12345678901234567',
         rrule: 'FREQ=DAILY;COUNT=10',
       });
-      (db.query.tasks.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(recurringTask);
-
-      let insertedValues: Record<string, unknown> | undefined;
-      const updateCalls: Array<Record<string, unknown>> = [];
-      (db.transaction as ReturnType<typeof vi.fn>).mockImplementation(async (fn) => {
-        const txUpdateChain = {
-          set: vi.fn().mockReturnThis(),
-          where: vi.fn().mockResolvedValue([]),
-        };
-        const txInsertChain = {
-          values: vi.fn((values: Record<string, unknown>) => {
-            insertedValues = values;
-            return txInsertChain;
-          }),
-          returning: vi.fn().mockResolvedValue([newSeriesRow]),
-        };
-        const tx = {
-          update: vi.fn().mockImplementation((table: unknown) => {
-            updateCalls.push({ table });
-            return txUpdateChain;
-          }),
-          insert: vi.fn().mockReturnValue(txInsertChain),
-        };
-        return fn(tx);
-      });
+      mockSeries(recurringTask);
+      const updateChain = mockUpdateChain([]);
+      const insertChain = mockInsertChain([newSeriesRow]);
 
       await service.updateTask(
         TEST_USER_ID,
@@ -742,15 +619,23 @@ describe('TaskService', () => {
         '2026-03-20T10:00:00Z',
       );
 
-      // The tail series starts at the split occurrence, not the original anchor.
-      expect((insertedValues as { dueAt?: Date }).dueAt).toEqual(new Date('2026-03-20T10:00:00Z'));
-      // Only the post-split exclusion moves with it.
-      expect((insertedValues as { exDates?: Date[] }).exDates).toEqual([
-        new Date('2026-03-25T10:00:00Z'),
-      ]);
-      // Three updates: the head's rrule/exDates, and the re-pointing of
-      // future exception rows at the new series.
-      expect(updateCalls.length).toBe(2);
+      expect(insertChain.values).toHaveBeenCalledWith(
+        expect.objectContaining({
+          // The tail starts at the split occurrence, not the original anchor…
+          dueAt: new Date('2026-03-20T10:00:00Z'),
+          // …keeps what was left of the count…
+          rrule: 'FREQ=DAILY;COUNT=11',
+          // …and only takes the post-split exclusion with it.
+          exDates: [new Date('2026-03-25T10:00:00Z')],
+        }),
+      );
+      expect(updateChain.set).toHaveBeenCalledWith(
+        expect.objectContaining({ exDates: [new Date('2026-03-05T10:00:00Z')] }),
+      );
+      // Future exception rows are re-pointed at the new series.
+      expect(updateChain.set).toHaveBeenCalledWith(
+        expect.objectContaining({ recurringTaskId: 'newseries12345678901234567' }),
+      );
     });
 
     it('should emit SSE event on direct update', async () => {
@@ -869,72 +754,36 @@ describe('TaskService', () => {
       const recurringTask = makeTaskRow({ rrule: 'FREQ=DAILY' });
       (db.query.tasks.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(recurringTask);
 
-      const txUpdateChain = {
-        set: vi.fn().mockReturnThis(),
-        where: vi.fn().mockResolvedValue([]),
-      };
-      (db.transaction as ReturnType<typeof vi.fn>).mockImplementation(async (fn) => {
-        const tx = {
-          update: vi.fn().mockReturnValue(txUpdateChain),
-        };
-        return fn(tx);
-      });
+      const updateChain = mockUpdateChain([{ id: TEST_TASK_ID }]);
 
       await service.deleteTask(TEST_USER_ID, TEST_TASK_ID, 'all');
 
-      expect(db.transaction).toHaveBeenCalled();
+      expect(updateChain.set).toHaveBeenCalledTimes(2);
+      expect(updateChain.set).toHaveBeenCalledWith({ deletedAt: expect.any(Date) });
     });
 
     it('should add exDate when deleting a single instance', async () => {
       const recurringTask = makeTaskRow({ rrule: 'FREQ=DAILY', exDates: null });
       (db.query.tasks.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(recurringTask);
-
-      const parentWithExDates = makeTaskRow({ rrule: 'FREQ=DAILY', exDates: [] });
-      const txUpdateChain = {
-        set: vi.fn().mockReturnThis(),
-        where: vi.fn().mockResolvedValue([]),
-      };
-      (db.transaction as ReturnType<typeof vi.fn>).mockImplementation(async (fn) => {
-        const tx = {
-          update: vi.fn().mockReturnValue(txUpdateChain),
-          query: {
-            tasks: {
-              findFirst: vi.fn().mockResolvedValue(parentWithExDates),
-            },
-          },
-        };
-        return fn(tx);
-      });
+      const updateChain = mockUpdateChain([]);
 
       await service.deleteTask(TEST_USER_ID, TEST_TASK_ID, 'instance', '2026-03-20T10:00:00Z');
 
-      expect(db.transaction).toHaveBeenCalled();
+      expect(updateChain.set).toHaveBeenCalledWith(
+        expect.objectContaining({ exDates: [new Date('2026-03-20T10:00:00Z')] }),
+      );
     });
 
     it('should set UNTIL on parent RRULE when deleting following instances', async () => {
       const recurringTask = makeTaskRow({ rrule: 'FREQ=DAILY' });
       (db.query.tasks.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(recurringTask);
-
-      const parentTask = makeTaskRow({ rrule: 'FREQ=DAILY' });
-      const txUpdateChain = {
-        set: vi.fn().mockReturnThis(),
-        where: vi.fn().mockResolvedValue([]),
-      };
-      (db.transaction as ReturnType<typeof vi.fn>).mockImplementation(async (fn) => {
-        const tx = {
-          update: vi.fn().mockReturnValue(txUpdateChain),
-          query: {
-            tasks: {
-              findFirst: vi.fn().mockResolvedValue(parentTask),
-            },
-          },
-        };
-        return fn(tx);
-      });
+      const updateChain = mockUpdateChain([]);
 
       await service.deleteTask(TEST_USER_ID, TEST_TASK_ID, 'following', '2026-03-20T10:00:00Z');
 
-      expect(db.transaction).toHaveBeenCalled();
+      expect(updateChain.set).toHaveBeenCalledWith(
+        expect.objectContaining({ rrule: 'FREQ=DAILY;UNTIL=20260319T235959Z' }),
+      );
     });
   });
 
@@ -1003,6 +852,58 @@ describe('TaskService', () => {
           completedAt: '2026-03-15T12:00:00.000Z',
         }),
       );
+    });
+  });
+
+  describe('recurring tasks in the to-do list', () => {
+    const series = () =>
+      makeTaskRow({ rrule: 'FREQ=WEEKLY', dueAt: new Date('2026-03-02T10:00:00Z') });
+
+    beforeEach(() => {
+      vi.useFakeTimers({ now: new Date('2026-03-18T12:00:00Z') });
+      return () => vi.useRealTimers();
+    });
+
+    async function listed(row: unknown) {
+      vi.mocked(db.query.tasks.findMany)
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([row] as never);
+      return (await service.listTasks(TEST_USER_ID, { sort: 'due_at' })).map((t) => t.dueAt);
+    }
+
+    it('shows the latest occurrence due, not the first one ever', async () => {
+      expect(await listed(series())).toEqual(['2026-03-16T10:00:00.000Z']);
+    });
+
+    it('moves on to the next occurrence once that one is done', async () => {
+      const row = { ...series(), exDates: [new Date('2026-03-16T10:00:00Z')] };
+      expect(await listed(row)).toEqual(['2026-03-23T10:00:00.000Z']);
+    });
+
+    it('drops off when nothing is left', async () => {
+      const row = {
+        ...series(),
+        rrule: 'FREQ=WEEKLY;COUNT=1',
+        exDates: [new Date('2026-03-02T10:00:00Z')],
+      };
+      expect(await listed(row)).toEqual([]);
+    });
+
+    it('completes one occurrence and leaves the series open', async () => {
+      mockSeries(series());
+      const updateChain = mockUpdateChain([]);
+      const insertChain = mockInsertChain([makeTaskRow({ status: 'done' })]);
+
+      await service.toggleTask(TEST_USER_ID, TEST_TASK_ID);
+
+      expect(insertChain.values).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: 'done',
+          completedAt: expect.any(Date),
+          originalDate: new Date('2026-03-16T10:00:00Z'),
+        }),
+      );
+      expect(updateChain.set).not.toHaveBeenCalledWith(expect.objectContaining({ status: 'done' }));
     });
   });
 
@@ -1149,6 +1050,8 @@ describe('TaskService', () => {
      * what keeps a recurring task due today above a one-off due next month.
      */
     it('should order recurring and non-recurring tasks together', async () => {
+      vi.useFakeTimers({ now: new Date('2026-03-02T12:00:00Z') });
+      onTestFinished(() => void vi.useRealTimers());
       const recurringDueSoon = makeTaskRow({
         id: 'aaaaaaaaaaaaaaaaaaaaaaaa',
         rrule: 'FREQ=WEEKLY',
@@ -1243,6 +1146,7 @@ describe('TaskService', () => {
         id: 'cccccccccccccccccccccccc',
         rrule: 'FREQ=DAILY',
         dueAt: new Date('2026-03-01T09:00:00Z'),
+        exDates: [new Date('2026-03-02T09:00:00Z')],
       });
       const exception = makeTaskRow({
         id: 'dddddddddddddddddddddddd',
@@ -1255,24 +1159,6 @@ describe('TaskService', () => {
       (db.query.tasks.findMany as ReturnType<typeof vi.fn>)
         .mockResolvedValueOnce([exception]) // point rows
         .mockResolvedValueOnce([parent]); // recurring parents
-
-      // The module-level mock is a passthrough; simulate what the real
-      // expander produces for this series: Mar 1 and Mar 3 occurrences (the
-      // Mar 2 occurrence was replaced by the exception row above).
-      vi.mocked(recurrenceService.expandRecurringTasks).mockImplementationOnce((() => [
-        {
-          ...parent,
-          dueAt: '2026-03-01T09:00:00.000Z',
-          isRecurringInstance: true,
-          instanceDate: '2026-03-01T09:00:00.000Z',
-        },
-        {
-          ...parent,
-          dueAt: '2026-03-03T09:00:00.000Z',
-          isRecurringInstance: true,
-          instanceDate: '2026-03-03T09:00:00.000Z',
-        },
-      ]) as never);
 
       const result = await service.listTasks(TEST_USER_ID, {
         sort: 'due_at',

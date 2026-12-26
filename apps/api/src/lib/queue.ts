@@ -74,6 +74,27 @@ export const cleanupQueue = new Queue(QUEUE_NAMES.CLEANUP, {
   },
 });
 
+/**
+ * Bound a queue operation.
+ *
+ * While Redis is unreachable BullMQ buffers commands and their promises stay
+ * pending for as long as the outage lasts, so an awaited `add` would hang the HTTP
+ * request that caused it. The buffered command still runs once Redis is back.
+ */
+export async function withQueueTimeout<T>(operation: Promise<T>, timeoutMs = 2000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Job queue did not respond')), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // ─── Worker Registry (for graceful shutdown) ───────────────────────
 
 const workers: Worker[] = [];

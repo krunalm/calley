@@ -1,15 +1,16 @@
-import { and, eq, gte, inArray, isNotNull, isNull, lt, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lt, sql } from 'drizzle-orm';
 
 import { db } from '../db';
-import { calendarCategories, reminders, tasks } from '../db/schema';
+import { calendarCategories, tasks, users } from '../db/schema';
 import { AppError } from '../lib/errors';
 import { logger } from '../lib/logger';
-import { reminderQueue } from '../lib/queue';
 import { sanitizeHtml } from '../lib/sanitize';
+import { addLocalDays, dayStart, localDay } from '../lib/zoned-time';
 import { recurrenceService } from './recurrence.service';
 import { reminderService } from './reminder.service';
 import { sseService } from './sse.service';
 
+import type { SeriesDefinition } from './recurrence.service';
 import type { CreateTaskInput, EditScope, ListTasksQuery, UpdateTaskInput } from '@calley/shared';
 
 // ─── Types ──────────────────────────────────────────────────────────
@@ -25,6 +26,7 @@ interface TaskRow {
   status: string;
   completedAt: Date | null;
   rrule: string | null;
+  timezone: string | null;
   exDates: Date[] | null;
   recurringTaskId: string | null;
   originalDate: Date | null;
@@ -45,6 +47,7 @@ interface TaskResponse {
   status: string;
   completedAt: string | null;
   rrule: string | null;
+  timezone: string | null;
   exDates: string[];
   recurringTaskId: string | null;
   originalDate: string | null;
@@ -54,7 +57,24 @@ interface TaskResponse {
   deletedAt: string | null;
 }
 
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
 // ─── Helpers ────────────────────────────────────────────────────────
+
+/** The parts of a task that decide when a series occurs. Needs a due date. */
+function seriesOf(task: TaskRow): SeriesDefinition {
+  return {
+    rrule: task.rrule!,
+    start: task.dueAt!,
+    timezone: task.timezone,
+    exDates: task.exDates,
+  };
+}
+
+/** Columns that follow from a status change. */
+function statusColumns(status: string) {
+  return { status, completedAt: status === 'done' ? new Date() : null };
+}
 
 function toTaskResponse(row: TaskRow): TaskResponse {
   return {
@@ -68,6 +88,7 @@ function toTaskResponse(row: TaskRow): TaskResponse {
     status: row.status,
     completedAt: row.completedAt ? row.completedAt.toISOString() : null,
     rrule: row.rrule,
+    timezone: row.timezone ?? null,
     exDates: (row.exDates ?? []).map((d) => d.toISOString()),
     recurringTaskId: row.recurringTaskId,
     originalDate: row.originalDate ? row.originalDate.toISOString() : null,
@@ -91,6 +112,18 @@ const MAX_EX_DATES = 500;
  * poll. The panel virtualises well below this.
  */
 const MAX_TASKS_PER_LIST = 1000;
+
+/** SQL counterpart of `sortTaskResponses`, so the row limit keeps the right rows. */
+const SQL_ORDER = {
+  due_at: [asc(tasks.dueAt), asc(tasks.sortOrder), asc(tasks.id)],
+  priority: [
+    sql`array_position(ARRAY['high', 'medium', 'low']::text[], ${tasks.priority}::text)`,
+    asc(tasks.sortOrder),
+    asc(tasks.id),
+  ],
+  created_at: [desc(tasks.createdAt), desc(tasks.id)],
+  sort_order: [asc(tasks.sortOrder), asc(tasks.createdAt), asc(tasks.id)],
+};
 
 // ─── Sorting ────────────────────────────────────────────────────────
 
@@ -158,8 +191,8 @@ export class TaskService {
    * - Recurring parents. A parent whose anchor date is outside the window can
    *   still generate occurrences inside it (and vice versa), so parents are
    *   fetched without a due filter and, when a window was requested, expanded
-   *   into instances within it. Without a window the parent is returned as-is
-   *   (the task panel shows a series once, at its anchor date).
+   *   into instances within it. Without a window — the to-do list — a series
+   *   appears once, as its current occurrence (see `currentOccurrence`).
    */
   async listTasks(userId: string, filters: ListTasksQuery): Promise<TaskResponse[]> {
     const commonConditions = [eq(tasks.userId, userId), isNull(tasks.deletedAt)];
@@ -194,10 +227,12 @@ export class TaskService {
     const [pointRows, parentRows] = await Promise.all([
       db.query.tasks.findMany({
         where: and(...pointConditions),
+        orderBy: SQL_ORDER[filters.sort] ?? SQL_ORDER.sort_order,
         limit: MAX_TASKS_PER_LIST,
       }),
       db.query.tasks.findMany({
         where: and(...parentConditions),
+        orderBy: SQL_ORDER[filters.sort] ?? SQL_ORDER.sort_order,
         limit: MAX_TASKS_PER_LIST,
       }),
     ]);
@@ -221,7 +256,7 @@ export class TaskService {
       // runtime, exactly like recurring event instances do.
       parentResults = expanded as TaskResponse[];
     } else {
-      parentResults = parentRows.map((t) => toTaskResponse(t as TaskRow));
+      parentResults = parentRows.flatMap((t) => this.asCurrentOccurrence(t as TaskRow));
     }
 
     const merged = [...pointRows.map((t) => toTaskResponse(t as TaskRow)), ...parentResults];
@@ -255,9 +290,11 @@ export class TaskService {
     // Sanitize description HTML if present
     const description = data.description ? sanitizeHtml(data.description) : null;
 
-    // Validate RRULE if provided
+    // A series repeats on its owner's calendar, not in UTC.
+    const timezone = data.rrule ? await this.getUserTimezone(userId) : null;
     if (data.rrule) {
-      this.validateRrule(data.rrule);
+      const start = data.dueAt ? new Date(data.dueAt) : undefined;
+      recurrenceService.validateRrule(data.rrule, start, timezone);
     }
 
     const task = await db.transaction(async (tx) => {
@@ -279,58 +316,28 @@ export class TaskService {
           dueAt: data.dueAt ? new Date(data.dueAt) : null,
           priority: data.priority ?? 'none',
           rrule: data.rrule ?? null,
+          timezone,
           sortOrder: nextSortOrder,
         })
         .returning();
 
-      // Create reminder if specified
-      let inlineReminder: typeof reminders.$inferSelect | null = null;
-      if (data.reminder && data.dueAt) {
-        const triggerAt = new Date(
-          new Date(data.dueAt).getTime() - data.reminder.minutesBefore * 60 * 1000,
-        );
-
-        const [created] = await tx
-          .insert(reminders)
-          .values({
-            userId,
-            itemType: 'task',
-            itemId: inserted.id,
-            minutesBefore: data.reminder.minutesBefore,
-            method: data.reminder.method,
-            triggerAt,
-          })
-          .returning();
-        inlineReminder = created;
-      }
+      const inlineReminder =
+        data.reminder && inserted.dueAt
+          ? await reminderService.insertInlineReminder(
+              tx,
+              userId,
+              'task',
+              inserted.id,
+              { ...inserted, start: inserted.dueAt },
+              data.reminder,
+            )
+          : null;
 
       return { inserted, inlineReminder };
     });
 
-    // Enqueue BullMQ job for the inline reminder (outside transaction)
-    if (task.inlineReminder) {
-      try {
-        await reminderQueue.add(
-          'send-reminder',
-          {
-            reminderId: task.inlineReminder.id,
-            userId,
-            itemType: 'task',
-            itemId: task.inserted.id,
-            method: task.inlineReminder.method,
-          },
-          {
-            jobId: task.inlineReminder.id,
-            delay: Math.max(0, task.inlineReminder.triggerAt.getTime() - Date.now()),
-          },
-        );
-      } catch (err) {
-        logger.warn(
-          { err, reminderId: task.inlineReminder.id },
-          'Failed to enqueue inline reminder job',
-        );
-      }
-    }
+    // Outside the transaction: the job must not run before the row is visible.
+    if (task.inlineReminder) await reminderService.scheduleReminder(task.inlineReminder);
 
     logger.info({ userId, taskId: task.inserted.id }, 'Task created');
 
@@ -348,7 +355,8 @@ export class TaskService {
 
   /**
    * Update a task. For recurring tasks, the `scope` parameter determines
-   * how the edit is applied (same pattern as events).
+   * how the edit is applied (same pattern as events). When `instanceDate` is given,
+   * `dueAt` is the new due time of that occurrence, whatever the scope.
    */
   async updateTask(
     userId: string,
@@ -376,29 +384,13 @@ export class TaskService {
       sanitizedData.description = sanitizeHtml(sanitizedData.description);
     }
 
-    // Validate RRULE if provided
-    if (sanitizedData.rrule !== undefined && sanitizedData.rrule !== null) {
-      this.validateRrule(sanitizedData.rrule);
+    if (task.rrule !== null && scope === 'instance') {
+      return this.updateInstance(userId, taskId, sanitizedData, instanceDate);
     }
-
-    const isRecurring = task.rrule !== null;
-
-    // Non-recurring task or no scope specified: direct update
-    if (!isRecurring || !scope) {
-      return this.directUpdate(userId, taskId, sanitizedData);
+    if (task.rrule !== null && scope === 'following') {
+      return this.updateFollowing(userId, taskId, sanitizedData, instanceDate);
     }
-
-    // Recurring task with scope
-    switch (scope) {
-      case 'instance':
-        return this.updateInstance(userId, task as TaskRow, sanitizedData, instanceDate);
-      case 'following':
-        return this.updateFollowing(userId, task as TaskRow, sanitizedData, instanceDate);
-      case 'all':
-        return this.directUpdate(userId, taskId, sanitizedData);
-      default:
-        throw new AppError(400, 'VALIDATION_ERROR', `Invalid scope: ${scope}`);
-    }
+    return this.updateWhole(userId, taskId, sanitizedData, instanceDate);
   }
 
   /**
@@ -419,29 +411,14 @@ export class TaskService {
       throw new AppError(404, 'NOT_FOUND', 'Task not found');
     }
 
-    const isRecurring = task.rrule !== null;
-
-    // Non-recurring or no scope: simple soft delete
-    if (!isRecurring || !scope) {
-      await this.softDelete(userId, taskId);
-      logger.info({ userId, taskId }, 'Task deleted');
-      sseService.emit(userId, 'task:deleted', { id: taskId });
-      return;
+    if (task.rrule !== null && scope === 'instance') {
+      await this.deleteInstance(userId, taskId, instanceDate);
+    } else if (task.rrule !== null && scope === 'following') {
+      await this.deleteFollowing(userId, taskId, instanceDate);
+    } else {
+      await this.deleteAll(userId, [taskId]);
     }
-
-    switch (scope) {
-      case 'instance':
-        await this.deleteInstance(userId, task as TaskRow, instanceDate);
-        break;
-      case 'following':
-        await this.deleteFollowing(userId, task as TaskRow, instanceDate);
-        break;
-      case 'all':
-        await this.deleteAll(userId, taskId);
-        break;
-      default:
-        throw new AppError(400, 'VALIDATION_ERROR', `Invalid scope: ${scope}`);
-    }
+    await reminderService.resyncItemReminders(userId, 'task', taskId);
 
     logger.info({ userId, taskId, scope }, 'Task deleted');
     sseService.emit(userId, 'task:deleted', { id: taskId, scope });
@@ -450,8 +427,11 @@ export class TaskService {
   /**
    * Toggle task completion status (todo ↔ done).
    * Sets or clears completedAt accordingly.
+   *
+   * For a recurring task this completes one occurrence — `instanceDate`, or the
+   * current one — and the series carries on.
    */
-  async toggleTask(userId: string, taskId: string): Promise<TaskResponse> {
+  async toggleTask(userId: string, taskId: string, instanceDate?: string): Promise<TaskResponse> {
     const task = await db.query.tasks.findFirst({
       where: and(eq(tasks.id, taskId), eq(tasks.userId, userId), isNull(tasks.deletedAt)),
     });
@@ -462,13 +442,18 @@ export class TaskService {
 
     const isDone = task.status === 'done';
     const newStatus = isDone ? 'todo' : 'done';
-    const newCompletedAt = isDone ? null : new Date();
+
+    if (task.rrule && task.dueAt && !isDone) {
+      const occurrence = instanceDate ?? this.currentInstanceDate(task as TaskRow);
+      if (occurrence) {
+        return this.updateInstance(userId, taskId, { status: 'done' }, occurrence);
+      }
+    }
 
     const [updated] = await db
       .update(tasks)
       .set({
-        status: newStatus,
-        completedAt: newCompletedAt,
+        ...statusColumns(newStatus),
         updatedAt: new Date(),
       })
       .where(and(eq(tasks.id, taskId), eq(tasks.userId, userId), isNull(tasks.deletedAt)))
@@ -505,40 +490,61 @@ export class TaskService {
     });
 
     logger.info({ userId, count: ids.length }, 'Tasks reordered');
+    sseService.emit(userId, 'task:updated', { ids });
   }
 
   /**
-   * Bulk complete tasks — marks all specified tasks as done.
+   * Bulk complete tasks — marks all specified tasks as done. For recurring tasks
+   * that is their current occurrence, as in `toggleTask`.
    */
   async bulkComplete(userId: string, ids: string[]): Promise<number> {
-    const now = new Date();
-    const result = await db
-      .update(tasks)
-      .set({
-        status: 'done',
-        completedAt: now,
-        updatedAt: now,
-      })
-      .where(and(inArray(tasks.id, ids), eq(tasks.userId, userId), isNull(tasks.deletedAt)))
-      .returning({ id: tasks.id });
+    const recurring = (await db.query.tasks.findMany({
+      where: and(
+        inArray(tasks.id, ids),
+        eq(tasks.userId, userId),
+        isNull(tasks.deletedAt),
+        isNotNull(tasks.rrule),
+        isNotNull(tasks.dueAt),
+      ),
+    })) as TaskRow[];
+    const occurrences = recurring.flatMap((task) => {
+      const instanceDate = this.currentInstanceDate(task);
+      return instanceDate ? [{ id: task.id, instanceDate }] : [];
+    });
 
-    logger.info({ userId, count: result.length }, 'Tasks bulk completed');
-    return result.length;
+    const skip = new Set(occurrences.map((o) => o.id));
+    const plainIds = ids.filter((id) => !skip.has(id));
+    const result =
+      plainIds.length === 0
+        ? []
+        : await db
+            .update(tasks)
+            .set({ ...statusColumns('done'), updatedAt: new Date() })
+            .where(
+              and(inArray(tasks.id, plainIds), eq(tasks.userId, userId), isNull(tasks.deletedAt)),
+            )
+            .returning({ id: tasks.id });
+
+    for (const { id, instanceDate } of occurrences) {
+      await this.updateInstance(userId, id, { status: 'done' }, instanceDate);
+    }
+
+    const completed = result.length + occurrences.length;
+    logger.info({ userId, count: completed }, 'Tasks bulk completed');
+    if (result.length > 0) {
+      sseService.emit(userId, 'task:updated', { ids: result.map((r) => r.id) });
+    }
+    return completed;
   }
 
   /**
    * Bulk delete tasks — soft deletes all specified tasks.
    */
   async bulkDelete(userId: string, ids: string[]): Promise<number> {
-    const now = new Date();
-    const result = await db
-      .update(tasks)
-      .set({ deletedAt: now })
-      .where(and(inArray(tasks.id, ids), eq(tasks.userId, userId), isNull(tasks.deletedAt)))
-      .returning({ id: tasks.id });
-
-    logger.info({ userId, count: result.length }, 'Tasks bulk deleted');
-    return result.length;
+    const deleted = await this.deleteAll(userId, ids);
+    logger.info({ userId, count: deleted.length }, 'Tasks bulk deleted');
+    if (deleted.length > 0) sseService.emit(userId, 'task:deleted', { ids: deleted });
+    return deleted.length;
   }
 
   // ─── Private Helpers ────────────────────────────────────────────────
@@ -556,134 +562,293 @@ export class TaskService {
     }
   }
 
-  /**
-   * RRULE validation using the recurrence service.
-   */
-  private validateRrule(rrule: string): void {
-    recurrenceService.validateRrule(rrule);
+  /** The zone new series repeat in. */
+  private async getUserTimezone(userId: string): Promise<string> {
+    const user = await db.query.users.findFirst({
+      where: eq(users.id, userId),
+      columns: { timezone: true },
+    });
+    return user?.timezone || 'UTC';
+  }
+
+  /** `instanceDate` of a recurring task's current occurrence, if it has one left. */
+  private currentInstanceDate(task: TaskRow): string | null {
+    return recurrenceService.currentOccurrence(seriesOf(task), new Date())?.toISOString() ?? null;
   }
 
   /**
-   * Direct update of a task (non-recurring or scope='all').
+   * A recurring parent as one entry of a to-do list: its current occurrence, or
+   * nothing once every occurrence is done.
    */
-  private async directUpdate(
+  private asCurrentOccurrence(task: TaskRow): TaskResponse[] {
+    const response = toTaskResponse(task);
+    if (!task.dueAt) return [response];
+
+    let instanceDate: string | null;
+    try {
+      instanceDate = this.currentInstanceDate(task);
+    } catch (err) {
+      // An unsupported rule from before validation: still show the task.
+      logger.warn({ err, taskId: task.id }, 'Could not resolve the current occurrence of a task');
+      return [response];
+    }
+    if (!instanceDate) return [];
+    const instance = { ...response, dueAt: instanceDate, isRecurringInstance: true, instanceDate };
+    return [instance];
+  }
+
+  /**
+   * Read a task for modification, holding a row lock until the transaction ends.
+   *
+   * Series edits are read-modify-write on `exDates` and `rrule`; without the lock
+   * two at once each start from the same value and the second erases the first.
+   */
+  private async lockTask(tx: Transaction, userId: string, taskId: string): Promise<TaskRow> {
+    const [task] = await tx
+      .select()
+      .from(tasks)
+      .where(and(eq(tasks.id, taskId), eq(tasks.userId, userId), isNull(tasks.deletedAt)))
+      .for('update');
+
+    if (!task) {
+      throw new AppError(404, 'NOT_FOUND', 'Task not found');
+    }
+    return task as TaskRow;
+  }
+
+  /** Validate the occurrence a scoped request refers to and return its date. */
+  private requireOccurrence(task: TaskRow, instanceDate: string | undefined): Date {
+    if (!instanceDate) {
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        'instanceDate is required to change part of a recurring task',
+      );
+    }
+    const date = new Date(instanceDate);
+    if (!task.rrule || !task.dueAt || !recurrenceService.hasOccurrenceOn(seriesOf(task), date)) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'instanceDate is not an occurrence of this task');
+    }
+    date.setMilliseconds(0);
+    return date;
+  }
+
+  /**
+   * Condition matching the exception row for the occurrence on the local day of
+   * `date`. By day rather than timestamp: the series may have changed its time of
+   * day since the exception was made.
+   */
+  private exceptionOn(task: TaskRow, userId: string, date: Date) {
+    const tz = task.timezone ?? 'UTC';
+    const day = localDay(date.getTime(), tz);
+    return and(
+      eq(tasks.recurringTaskId, task.id),
+      eq(tasks.userId, userId),
+      isNull(tasks.deletedAt),
+      gte(tasks.originalDate, new Date(dayStart(day, tz))),
+      lt(tasks.originalDate, new Date(dayStart(day + 1, tz))),
+    );
+  }
+
+  /** The parent's exDates with `date` added, or null if it is already excluded. */
+  private excludeDate(task: TaskRow, date: Date): Date[] | null {
+    const tz = task.timezone ?? 'UTC';
+    const exDates = task.exDates ?? [];
+    const day = localDay(date.getTime(), tz);
+    if (exDates.some((d) => localDay(d.getTime(), tz) === day)) return null;
+    if (exDates.length >= MAX_EX_DATES) {
+      throw new AppError(
+        422,
+        'VALIDATION_ERROR',
+        'Too many excluded dates on this recurring task. Consider deleting the series and creating a new one.',
+      );
+    }
+    return [...exDates, date];
+  }
+
+  /**
+   * Keep exDates and exception rows pointing at the same occurrences after a series
+   * moved by whole days. Returns the shifted exDates.
+   */
+  private async shiftExceptions(
+    tx: Transaction,
+    userId: string,
+    task: TaskRow,
+    dayDelta: number,
+  ): Promise<Date[]> {
+    const exDates = task.exDates ?? [];
+    if (dayDelta === 0) return exDates;
+
+    const tz = task.timezone ?? 'UTC';
+    const shift = (date: Date) => new Date(addLocalDays(date.getTime(), dayDelta, tz));
+
+    const rows = await tx.query.tasks.findMany({
+      where: and(
+        eq(tasks.recurringTaskId, task.id),
+        eq(tasks.userId, userId),
+        isNull(tasks.deletedAt),
+        isNotNull(tasks.originalDate),
+      ),
+      columns: { id: true, originalDate: true },
+    });
+    for (const row of rows) {
+      await tx
+        .update(tasks)
+        .set({ originalDate: shift(row.originalDate!) })
+        .where(and(eq(tasks.id, row.id), eq(tasks.userId, userId)));
+    }
+    return exDates.map(shift);
+  }
+
+  /**
+   * Update a task as a whole: a one-off task, or every occurrence of a series.
+   * See `updateTask` for how `instanceDate` changes the meaning of `dueAt`.
+   */
+  private async updateWhole(
     userId: string,
     taskId: string,
     data: UpdateTaskInput,
+    instanceDate?: string,
   ): Promise<TaskResponse> {
-    const setValues: Record<string, unknown> = { updatedAt: new Date() };
+    const userTimezone = data.rrule ? await this.getUserTimezone(userId) : null;
 
-    if (data.title !== undefined) setValues.title = data.title;
-    if (data.description !== undefined) setValues.description = data.description;
-    if (data.dueAt !== undefined) setValues.dueAt = data.dueAt ? new Date(data.dueAt) : null;
-    if (data.priority !== undefined) setValues.priority = data.priority;
-    if (data.status !== undefined) {
-      setValues.status = data.status;
-      // Auto-set completedAt when status changes
-      if (data.status === 'done') {
-        setValues.completedAt = new Date();
-      } else {
-        setValues.completedAt = null;
+    const updated = await db.transaction(async (tx) => {
+      const task = await this.lockTask(tx, userId, taskId);
+
+      let dueAt = task.dueAt;
+      let rrule = task.rrule;
+      let exDates = task.exDates ?? [];
+
+      if (data.dueAt !== undefined) dueAt = data.dueAt ? new Date(data.dueAt) : null;
+      if (task.rrule && task.dueAt && instanceDate && dueAt && data.dueAt) {
+        const from = this.requireOccurrence(task, instanceDate);
+        const moved = recurrenceService.moveSeries(seriesOf(task), from, dueAt);
+        dueAt = moved.start;
+        rrule = moved.rrule;
+        exDates = await this.shiftExceptions(tx, userId, task, moved.dayDelta);
       }
-    }
-    if (data.categoryId !== undefined) setValues.categoryId = data.categoryId;
-    if (data.rrule !== undefined) setValues.rrule = data.rrule;
 
-    const [updated] = await db
-      .update(tasks)
-      .set(setValues)
-      .where(and(eq(tasks.id, taskId), eq(tasks.userId, userId), isNull(tasks.deletedAt)))
-      .returning();
+      if (data.rrule !== undefined) rrule = data.rrule;
+      const timezone = rrule ? (task.timezone ?? userTimezone ?? 'UTC') : null;
+      if (data.rrule) {
+        recurrenceService.validateRrule(data.rrule, dueAt ?? undefined, timezone);
+      }
+      if (!rrule) exDates = [];
 
-    if (!updated) {
-      throw new AppError(404, 'NOT_FOUND', 'Task not found');
-    }
+      const [row] = await tx
+        .update(tasks)
+        .set({
+          ...(data.title !== undefined && { title: data.title }),
+          ...(data.description !== undefined && { description: data.description }),
+          ...(data.priority !== undefined && { priority: data.priority }),
+          ...(data.status !== undefined && statusColumns(data.status)),
+          ...(data.categoryId !== undefined && { categoryId: data.categoryId }),
+          dueAt,
+          rrule,
+          timezone,
+          exDates,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(tasks.id, taskId), eq(tasks.userId, userId), isNull(tasks.deletedAt)))
+        .returning();
+      return row as TaskRow;
+    });
 
     // Reminders are anchored to dueAt, so a reschedule has to move them too.
-    if (data.dueAt !== undefined) {
-      await reminderService.resyncItemReminders(userId, 'task', taskId, updated.dueAt);
+    if (data.dueAt !== undefined || data.rrule !== undefined) {
+      await reminderService.resyncItemReminders(userId, 'task', taskId);
     }
 
     logger.info({ userId, taskId }, 'Task updated');
 
-    const response = toTaskResponse(updated as TaskRow);
-
-    sseService.emit(userId, 'task:updated', { id: response.id, ...data });
-
+    const response = toTaskResponse(updated);
+    sseService.emit(userId, 'task:updated', { id: response.id });
     return response;
   }
 
   /**
    * Edit a single instance of a recurring task.
-   * Creates an exception record (new task linked to parent via recurringTaskId).
+   * Creates an exception record (new task linked to parent via recurringTaskId), or
+   * updates the one made by an earlier edit.
    */
   private async updateInstance(
     userId: string,
-    parentTask: TaskRow,
+    taskId: string,
     data: UpdateTaskInput,
     instanceDate?: string,
   ): Promise<TaskResponse> {
-    if (!instanceDate) {
-      throw new AppError(
-        400,
-        'VALIDATION_ERROR',
-        'instanceDate is required when editing a single instance',
-      );
-    }
+    const { result, isNew } = await db.transaction(async (tx) => {
+      const parent = await this.lockTask(tx, userId, taskId);
+      const date = this.requireOccurrence(parent, instanceDate);
 
-    const origDate = new Date(instanceDate);
-    origDate.setMilliseconds(0);
+      const existing = (await tx.query.tasks.findFirst({
+        where: this.exceptionOn(parent, userId, date),
+      })) as TaskRow | undefined;
 
-    // The occurrence's own date — not the series' anchor date — is the default
-    // due date for the exception. Before this, editing the March 19 occurrence
-    // without touching the due field silently rescheduled it to the series'
-    // first due date, so "edit this occurrence" made the task move.
-    const instanceDueAt = parentTask.dueAt ? origDate : null;
-
-    const result = await db.transaction(async (tx) => {
-      // Add instance date to parent's exDates
-      const currentExDates = (parentTask.exDates as Date[] | null) ?? [];
-      if (currentExDates.length >= MAX_EX_DATES) {
-        throw new AppError(
-          422,
-          'VALIDATION_ERROR',
-          'Too many excluded dates on this recurring task. Consider deleting the series and creating a new one.',
-        );
+      if (existing) {
+        const [row] = await tx
+          .update(tasks)
+          .set({
+            ...(data.title !== undefined && { title: data.title }),
+            ...(data.description !== undefined && { description: data.description }),
+            ...(data.dueAt !== undefined && { dueAt: data.dueAt ? new Date(data.dueAt) : null }),
+            ...(data.priority !== undefined && { priority: data.priority }),
+            ...(data.status !== undefined && statusColumns(data.status)),
+            ...(data.categoryId !== undefined && { categoryId: data.categoryId }),
+            updatedAt: new Date(),
+          })
+          .where(and(eq(tasks.id, existing.id), eq(tasks.userId, userId)))
+          .returning();
+        return { result: row as TaskRow, isNew: false };
       }
-      const newExDates = [...currentExDates, origDate];
 
+      const exDates = this.excludeDate(parent, date);
+      if (!exDates) {
+        throw new AppError(404, 'NOT_FOUND', 'This occurrence no longer exists');
+      }
       await tx
         .update(tasks)
-        .set({ exDates: newExDates, updatedAt: new Date() })
-        .where(and(eq(tasks.id, parentTask.id), eq(tasks.userId, userId), isNull(tasks.deletedAt)));
+        .set({ exDates, updatedAt: new Date() })
+        .where(and(eq(tasks.id, taskId), eq(tasks.userId, userId), isNull(tasks.deletedAt)));
 
-      // Create exception record as a new task
-      const [exception] = await tx
+      // The occurrence's own date — not the series' anchor date — is the default
+      // due date for the exception.
+      const dueAt = data.dueAt === undefined ? date : data.dueAt ? new Date(data.dueAt) : null;
+      const [row] = await tx
         .insert(tasks)
         .values({
           userId,
-          categoryId: data.categoryId ?? parentTask.categoryId,
-          title: data.title ?? parentTask.title,
-          description: data.description !== undefined ? data.description : parentTask.description,
-          dueAt:
-            data.dueAt !== undefined ? (data.dueAt ? new Date(data.dueAt) : null) : instanceDueAt,
-          priority: data.priority ?? parentTask.priority,
-          status: data.status ?? parentTask.status,
-          recurringTaskId: parentTask.id,
-          originalDate: origDate,
-          sortOrder: parentTask.sortOrder,
+          categoryId: data.categoryId ?? parent.categoryId,
+          title: data.title ?? parent.title,
+          description: data.description !== undefined ? data.description : parent.description,
+          dueAt,
+          priority: data.priority ?? parent.priority,
+          ...statusColumns(data.status ?? parent.status),
+          recurringTaskId: taskId,
+          originalDate: date,
+          sortOrder: parent.sortOrder,
         })
         .returning();
 
-      return exception;
+      if (dueAt && row.status !== 'done') {
+        await reminderService.copyReminders(tx, userId, 'task', taskId, row.id, dueAt);
+      }
+      return { result: row as TaskRow, isNew: true };
     });
 
+    // The series no longer covers this occurrence; the row does, with its own time.
+    if (isNew) await reminderService.resyncItemReminders(userId, 'task', taskId);
+    if (isNew || data.dueAt !== undefined) {
+      await reminderService.resyncItemReminders(userId, 'task', result.id);
+    }
+
     logger.info(
-      { userId, parentTaskId: parentTask.id, exceptionId: result.id, instanceDate },
+      { userId, parentTaskId: taskId, exceptionId: result.id, instanceDate },
       'Recurring task instance updated (exception)',
     );
+    sseService.emit(userId, 'task:updated', { id: taskId, scope: 'instance' });
 
-    return toTaskResponse(result as TaskRow);
+    return toTaskResponse(result);
   }
 
   /**
@@ -692,124 +857,130 @@ export class TaskService {
    */
   private async updateFollowing(
     userId: string,
-    parentTask: TaskRow,
+    taskId: string,
     data: UpdateTaskInput,
     instanceDate?: string,
   ): Promise<TaskResponse> {
-    if (!instanceDate) {
-      throw new AppError(
-        400,
-        'VALIDATION_ERROR',
-        'instanceDate is required when editing following instances',
-      );
-    }
-
-    const splitDate = new Date(instanceDate);
-
-    // Terminate the original series just before the split date, and compute the
-    // tail's rule with the occurrence budget the original had left — a
-    // verbatim copy would restart a `COUNT=N` counter and resurrect occurrences
-    // the original series had already consumed.
-    const { head: updatedRrule, tail: tailRrule } = recurrenceService.splitSeriesAt(
-      parentTask.rrule!,
-      parentTask.dueAt ?? splitDate,
-      splitDate,
-    );
-
-    if (tailRrule === null) {
-      throw new AppError(
-        422,
-        'VALIDATION_ERROR',
-        'This series has no occurrences on or after the selected date',
-      );
-    }
-
-    // Everything the user already did to the tail of the series has to move to
-    // the new series. The old parent stops generating occurrences at UNTIL, so
-    // a future exclusion or exception left behind on it is dead state: a
-    // deleted occurrence would reappear under the new series, and an edited one
-    // would silently revert to the series defaults. This mirrors the event
-    // service's split.
-    const splitMs = splitDate.getTime();
-    const parentExDates = (parentTask.exDates as Date[] | null) ?? [];
-    const retainedExDates = parentExDates.filter((d) => d.getTime() < splitMs);
-    const migratedExDates = parentExDates.filter((d) => d.getTime() >= splitMs);
-
-    // The new series starts at the split occurrence — not at the original
-    // series' anchor date — unless the edit explicitly moves the due date.
-    // `instanceDate` is the occurrence's own datetime, which already carries
-    // the series' time-of-day.
-    const newDueAt =
-      data.dueAt !== undefined
-        ? data.dueAt
-          ? new Date(data.dueAt)
-          : null
-        : parentTask.dueAt
-          ? new Date(splitDate)
-          : null;
-
     const result = await db.transaction(async (tx) => {
+      const task = await this.lockTask(tx, userId, taskId);
+      const splitDate = this.requireOccurrence(task, instanceDate);
+      const series = seriesOf(task);
+      const { timezone } = task;
+      const tz = timezone ?? 'UTC';
+
+      const before = recurrenceService.occurrencesBefore(series, splitDate);
+      // From the first occurrence this is the whole series; splitting would leave
+      // behind an original with nothing in it.
+      if (before === 'none') return null;
+
+      const { head, tail } = recurrenceService.splitSeriesAt(
+        task.rrule!,
+        series.start,
+        splitDate,
+        timezone,
+      );
+      if (tail === null) {
+        throw new AppError(
+          422,
+          'VALIDATION_ERROR',
+          'This series has no occurrences on or after the selected date',
+        );
+      }
+
+      // The new series starts at the split occurrence unless the edit moves it.
+      const dueAt = data.dueAt === undefined ? splitDate : data.dueAt ? new Date(data.dueAt) : null;
+      const moved = recurrenceService.moveSeries(
+        { ...series, rrule: tail, start: splitDate },
+        splitDate,
+        dueAt ?? splitDate,
+      );
+      const rrule = data.rrule !== undefined ? data.rrule : moved.rrule;
+      if (data.rrule) {
+        recurrenceService.validateRrule(data.rrule, dueAt ?? undefined, timezone);
+      }
+
+      // Exclusions and exception rows from the split on belong to the new series;
+      // left behind they would be dead state and the occurrences would come back.
+      const splitDayStart = dayStart(localDay(splitDate.getTime(), tz), tz);
+      const exDates = task.exDates ?? [];
+      const retained = exDates.filter((d) => d.getTime() < splitDayStart);
+      const migrated = exDates.filter((d) => d.getTime() >= splitDayStart);
+
+      const futureExceptions = and(
+        eq(tasks.recurringTaskId, taskId),
+        eq(tasks.userId, userId),
+        isNull(tasks.deletedAt),
+      );
+      // Unlike an edited event, a completed or edited task is a row of its own, so
+      // an original with nothing left to do still has history hanging off it.
+      const isHeadEmpty =
+        before === 'excluded' &&
+        !(await tx.query.tasks.findFirst({
+          where: and(futureExceptions, lt(tasks.originalDate, new Date(splitDayStart))),
+          columns: { id: true },
+        }));
+
       await tx
         .update(tasks)
-        .set({ rrule: updatedRrule, exDates: retainedExDates, updatedAt: new Date() })
-        .where(
-          and(
-            eq(tasks.id, parentTask.id),
-            eq(tasks.userId, parentTask.userId),
-            isNull(tasks.deletedAt),
-          ),
-        );
+        .set({
+          rrule: head,
+          exDates: retained,
+          updatedAt: new Date(),
+          ...(isHeadEmpty && { deletedAt: new Date() }),
+        })
+        .where(and(eq(tasks.id, taskId), eq(tasks.userId, userId), isNull(tasks.deletedAt)));
 
-      // Create new series with updated fields
-      const [newSeries] = await tx
+      const [created] = await tx
         .insert(tasks)
         .values({
           userId,
-          categoryId: data.categoryId ?? parentTask.categoryId,
-          title: data.title ?? parentTask.title,
-          description: data.description !== undefined ? data.description : parentTask.description,
-          dueAt: newDueAt,
-          priority: data.priority ?? parentTask.priority,
-          status: data.status ?? parentTask.status,
-          rrule: data.rrule !== undefined ? data.rrule : tailRrule,
-          exDates: migratedExDates,
-          sortOrder: parentTask.sortOrder,
+          categoryId: data.categoryId ?? task.categoryId,
+          title: data.title ?? task.title,
+          description: data.description !== undefined ? data.description : task.description,
+          dueAt,
+          priority: data.priority ?? task.priority,
+          ...statusColumns(data.status ?? task.status),
+          rrule,
+          timezone: rrule ? tz : null,
+          exDates: rrule ? migrated : [],
+          sortOrder: task.sortOrder,
         })
         .returning();
+      let newSeries = created as TaskRow;
 
-      // Re-point future exception rows at the new series so the edits they
-      // carry keep applying to the occurrences they replaced.
       await tx
         .update(tasks)
         .set({ recurringTaskId: newSeries.id, updatedAt: new Date() })
-        .where(
-          and(
-            eq(tasks.recurringTaskId, parentTask.id),
-            eq(tasks.userId, userId),
-            isNull(tasks.deletedAt),
-            gte(tasks.originalDate, splitDate),
-          ),
-        );
+        .where(and(futureExceptions, gte(tasks.originalDate, new Date(splitDayStart))));
 
+      if (rrule && moved.dayDelta !== 0) {
+        const shifted = await this.shiftExceptions(tx, userId, newSeries, moved.dayDelta);
+        const [row] = await tx
+          .update(tasks)
+          .set({ exDates: shifted })
+          .where(and(eq(tasks.id, newSeries.id), eq(tasks.userId, userId)))
+          .returning();
+        newSeries = row as TaskRow;
+      }
+
+      if (dueAt) {
+        await reminderService.copyReminders(tx, userId, 'task', taskId, newSeries.id, dueAt);
+      }
       return newSeries;
     });
 
+    if (!result) return this.updateWhole(userId, taskId, data, instanceDate);
+
+    await reminderService.resyncItemReminders(userId, 'task', taskId);
+    await reminderService.resyncItemReminders(userId, 'task', result.id);
+
     logger.info(
-      { userId, parentTaskId: parentTask.id, newSeriesId: result.id, instanceDate },
+      { userId, parentTaskId: taskId, newSeriesId: result.id, instanceDate },
       'Recurring task series split',
     );
+    sseService.emit(userId, 'task:updated', { id: taskId, scope: 'following' });
 
-    return toTaskResponse(result as TaskRow);
-  }
-
-  /**
-   * Soft delete a single task.
-   */
-  private async softDelete(userId: string, taskId: string): Promise<void> {
-    await db
-      .update(tasks)
-      .set({ deletedAt: new Date() })
-      .where(and(eq(tasks.id, taskId), eq(tasks.userId, userId), isNull(tasks.deletedAt)));
+    return toTaskResponse(result);
   }
 
   /**
@@ -818,128 +989,93 @@ export class TaskService {
    */
   private async deleteInstance(
     userId: string,
-    task: TaskRow,
+    taskId: string,
     instanceDate?: string,
   ): Promise<void> {
-    if (!instanceDate) {
-      throw new AppError(
-        400,
-        'VALIDATION_ERROR',
-        'instanceDate is required when deleting a single instance',
-      );
-    }
-
-    const origDate = new Date(instanceDate);
-    const parentId = task.recurringTaskId ?? task.id;
-
     await db.transaction(async (tx) => {
-      // Soft-delete any exception for this instance
+      const task = await this.lockTask(tx, userId, taskId);
+      const date = this.requireOccurrence(task, instanceDate);
+
       await tx
         .update(tasks)
         .set({ deletedAt: new Date() })
-        .where(
-          and(
-            eq(tasks.recurringTaskId, parentId),
-            eq(tasks.userId, userId),
-            eq(tasks.originalDate, origDate),
-            isNull(tasks.deletedAt),
-          ),
-        );
+        .where(this.exceptionOn(task, userId, date));
 
-      // Add to parent's exDates
-      const parent = await tx.query.tasks.findFirst({
-        where: and(eq(tasks.id, parentId), eq(tasks.userId, userId), isNull(tasks.deletedAt)),
-      });
-
-      if (parent) {
-        const currentExDates = (parent.exDates as Date[] | null) ?? [];
-        if (currentExDates.length >= MAX_EX_DATES) {
-          throw new AppError(
-            422,
-            'VALIDATION_ERROR',
-            'Too many excluded dates on this recurring task. Consider deleting the series and creating a new one.',
-          );
-        }
-        const newExDates = [...currentExDates, origDate];
-
-        await tx
-          .update(tasks)
-          .set({ exDates: newExDates, updatedAt: new Date() })
-          .where(and(eq(tasks.id, parentId), eq(tasks.userId, userId), isNull(tasks.deletedAt)));
-      }
+      const exDates = this.excludeDate(task, date);
+      if (!exDates) return;
+      await tx
+        .update(tasks)
+        .set({ exDates, updatedAt: new Date() })
+        .where(and(eq(tasks.id, taskId), eq(tasks.userId, userId), isNull(tasks.deletedAt)));
     });
   }
 
   /**
-   * Delete this and all following instances of a recurring task.
-   * Sets UNTIL on the parent's RRULE to end before instanceDate.
+   * Delete this and all following instances of a recurring task. If that is every
+   * occurrence, the series itself is deleted.
    */
   private async deleteFollowing(
     userId: string,
-    task: TaskRow,
+    taskId: string,
     instanceDate?: string,
   ): Promise<void> {
-    if (!instanceDate) {
-      throw new AppError(
-        400,
-        'VALIDATION_ERROR',
-        'instanceDate is required when deleting following instances',
-      );
-    }
+    const isWholeSeries = await db.transaction(async (tx) => {
+      const task = await this.lockTask(tx, userId, taskId);
+      const splitDate = this.requireOccurrence(task, instanceDate);
+      if (recurrenceService.occurrencesBefore(seriesOf(task), splitDate) === 'none') return true;
 
-    const splitDate = new Date(instanceDate);
-    const parentId = task.recurringTaskId ?? task.id;
-
-    await db.transaction(async (tx) => {
-      const parent = await tx.query.tasks.findFirst({
-        where: and(eq(tasks.id, parentId), eq(tasks.userId, userId), isNull(tasks.deletedAt)),
-      });
-
-      if (!parent || !parent.rrule) return;
-
-      const updatedRrule = recurrenceService.terminateSeriesAt(parent.rrule, splitDate);
-
+      const tz = task.timezone ?? 'UTC';
       await tx
         .update(tasks)
-        .set({ rrule: updatedRrule, updatedAt: new Date() })
-        .where(and(eq(tasks.id, parentId), eq(tasks.userId, userId), isNull(tasks.deletedAt)));
+        .set({
+          rrule: recurrenceService.terminateSeriesAt(task.rrule!, splitDate, tz),
+          updatedAt: new Date(),
+        })
+        .where(and(eq(tasks.id, taskId), eq(tasks.userId, userId), isNull(tasks.deletedAt)));
 
-      // Soft delete exception records for dates >= instanceDate
+      const splitDayStart = dayStart(localDay(splitDate.getTime(), tz), tz);
       await tx
         .update(tasks)
         .set({ deletedAt: new Date() })
         .where(
           and(
-            eq(tasks.recurringTaskId, parentId),
+            eq(tasks.recurringTaskId, taskId),
             eq(tasks.userId, userId),
             isNull(tasks.deletedAt),
-            gte(tasks.originalDate, splitDate),
+            gte(tasks.originalDate, new Date(splitDayStart)),
           ),
         );
+      return false;
     });
+
+    if (isWholeSeries) await this.deleteAll(userId, [taskId]);
   }
 
   /**
-   * Delete all instances of a recurring task.
-   * Soft deletes the parent and all exception records.
+   * Soft delete tasks, along with the exception rows of any that recur. Returns the
+   * ids of the requested tasks that were deleted.
    */
-  private async deleteAll(userId: string, taskId: string): Promise<void> {
-    const now = new Date();
+  private async deleteAll(userId: string, ids: string[]): Promise<string[]> {
+    const deletedAt = new Date();
 
-    await db.transaction(async (tx) => {
-      // Soft delete all exception records
+    return db.transaction(async (tx) => {
       await tx
         .update(tasks)
-        .set({ deletedAt: now })
+        .set({ deletedAt })
         .where(
-          and(eq(tasks.recurringTaskId, taskId), eq(tasks.userId, userId), isNull(tasks.deletedAt)),
+          and(
+            inArray(tasks.recurringTaskId, ids),
+            eq(tasks.userId, userId),
+            isNull(tasks.deletedAt),
+          ),
         );
 
-      // Soft delete the parent task
-      await tx
+      const deleted = await tx
         .update(tasks)
-        .set({ deletedAt: now })
-        .where(and(eq(tasks.id, taskId), eq(tasks.userId, userId), isNull(tasks.deletedAt)));
+        .set({ deletedAt })
+        .where(and(inArray(tasks.id, ids), eq(tasks.userId, userId), isNull(tasks.deletedAt)))
+        .returning({ id: tasks.id });
+      return deleted.map((row) => row.id);
     });
   }
 }

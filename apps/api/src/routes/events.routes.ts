@@ -67,11 +67,13 @@ eventsRouter.get(
   '/:id',
   rateLimit({ limit: 120, windowSeconds: 60, keyPrefix: 'events:read', keyFn: userKey }),
   validate('param', eventIdParamSchema),
+  validate('query', eventScopeQuerySchema),
   async (c) => {
     const userId = c.get('userId')!;
     const { id } = c.get('validatedParam') as { id: string };
+    const { instanceDate } = c.get('validatedQuery') as EventScopeQuery;
 
-    const event = await eventService.getEvent(userId, id);
+    const event = await eventService.getEvent(userId, id, instanceDate);
     return c.json(event);
   },
 );
@@ -121,11 +123,13 @@ eventsRouter.post(
   rateLimit({ limit: 30, windowSeconds: 60, keyPrefix: 'events:create', keyFn: userKey }),
   doubleSubmitCsrf,
   validate('param', eventIdParamSchema),
+  validate('query', eventScopeQuerySchema),
   async (c) => {
     const userId = c.get('userId')!;
     const { id } = c.get('validatedParam') as { id: string };
+    const { instanceDate } = c.get('validatedQuery') as EventScopeQuery;
 
-    const event = await eventService.duplicateEvent(userId, id);
+    const event = await eventService.duplicateEvent(userId, id, instanceDate);
     return c.json(event, 201);
   },
 );

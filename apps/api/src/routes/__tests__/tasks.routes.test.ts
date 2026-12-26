@@ -210,7 +210,7 @@ describe('Task Routes — API Integration', () => {
       expect(res.status).toBe(200);
       const body = (await res.json()) as Record<string, unknown>;
       expect(body.status).toBe('done');
-      expect(taskService.toggleTask).toHaveBeenCalledWith(TEST_USER_ID, TEST_TASK_ID);
+      expect(taskService.toggleTask).toHaveBeenCalledWith(TEST_USER_ID, TEST_TASK_ID, undefined);
     });
 
     it('should reorder tasks', async () => {

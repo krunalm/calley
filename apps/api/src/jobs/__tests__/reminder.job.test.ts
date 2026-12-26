@@ -30,11 +30,19 @@ vi.mock('../../services/push-subscription.service', () => ({
   pushSubscriptionService: { sendPushToUser: vi.fn().mockResolvedValue(undefined) },
 }));
 
+vi.mock('../../services/reminder.service', () => ({
+  reminderService: {
+    nextOccurrence: vi.fn(),
+    rollReminder: vi.fn().mockResolvedValue(undefined),
+  },
+}));
+
 vi.mock('../../services/sse.service', () => ({ sseService: { emit: vi.fn() } }));
 
 import { db } from '../../db';
 import { sendEmail } from '../../lib/email';
 import { pushSubscriptionService } from '../../services/push-subscription.service';
+import { reminderService } from '../../services/reminder.service';
 import { sseService } from '../../services/sse.service';
 import { processReminderJob } from '../reminder.job';
 
@@ -248,5 +256,90 @@ describe('processReminderJob', () => {
 
     expect(sendEmail).toHaveBeenCalledTimes(1);
     expect(pushSubscriptionService.sendPushToUser).toHaveBeenCalledTimes(1);
+  });
+
+  // Regression: both channels ran in parallel, so an email outage re-sent the push
+  // on each of the job's retries.
+  it('does not push until the email went out', async () => {
+    mockClaim([pendingReminder({ method: 'both' })]);
+    vi.mocked(db.query.tasks.findFirst).mockResolvedValue({
+      title: 'Write notes',
+      dueAt: new Date('2026-04-20T14:00:00Z'),
+      deletedAt: null,
+    } as never);
+    vi.mocked(sendEmail).mockRejectedValueOnce(new Error('SMTP down'));
+
+    await expect(processReminderJob(jobPayload('both'))).rejects.toThrow('SMTP down');
+    expect(pushSubscriptionService.sendPushToUser).not.toHaveBeenCalled();
+  });
+
+  // Regression: the item and user lookups ran outside the error handling, so a
+  // database hiccup there left the reminder marked as sent.
+  it('releases the claim when looking up the item fails', async () => {
+    const chain = mockClaim([pendingReminder()]);
+    vi.mocked(db.query.tasks.findFirst).mockRejectedValueOnce(new Error('db down'));
+
+    await expect(processReminderJob(jobPayload())).rejects.toThrow('db down');
+    expect(chain.set).toHaveBeenCalledWith({ sentAt: null });
+  });
+
+  describe('recurring items', () => {
+    const occurredAt = new Date('2026-04-20T14:00:00Z');
+
+    beforeEach(() => {
+      vi.mocked(db.query.tasks.findFirst).mockResolvedValue({
+        title: 'Weekly report',
+        dueAt: new Date('2026-04-06T14:00:00Z'),
+        deletedAt: null,
+        rrule: 'FREQ=WEEKLY',
+        timezone: 'UTC',
+        exDates: [],
+      } as never);
+      vi.mocked(reminderService.nextOccurrence).mockResolvedValue({
+        start: occurredAt,
+        override: null,
+      });
+    });
+
+    it('announces the occurrence that is due and moves to the next', async () => {
+      const chain = mockClaim([pendingReminder()]);
+
+      await processReminderJob(jobPayload());
+
+      const { html } = vi.mocked(sendEmail).mock.calls[0][0] as { html: string };
+      expect(html).toContain('date=2026-04-20'); // not the first occurrence, Apr 6
+      expect(reminderService.rollReminder).toHaveBeenCalledWith(
+        expect.objectContaining({ id: REMINDER_ID }),
+        expect.objectContaining({ rrule: 'FREQ=WEEKLY' }),
+        occurredAt,
+      );
+      expect(chain.set).toHaveBeenCalledTimes(1);
+    });
+
+    it('stays silent for a deleted occurrence but keeps going', async () => {
+      mockClaim([pendingReminder()]);
+      vi.mocked(reminderService.nextOccurrence).mockResolvedValue({
+        start: new Date('2026-04-27T14:00:00Z'),
+        override: null,
+      });
+
+      await processReminderJob(jobPayload());
+
+      expect(sendEmail).not.toHaveBeenCalled();
+      expect(reminderService.rollReminder).toHaveBeenCalled();
+    });
+
+    it('gives up on one occurrence, not the series, when delivery keeps failing', async () => {
+      const chain = mockClaim([pendingReminder()]);
+      vi.mocked(sendEmail).mockRejectedValue(new Error('SMTP down'));
+
+      await expect(processReminderJob(jobPayload())).rejects.toThrow();
+      expect(chain.set).toHaveBeenCalledWith({ sentAt: null });
+      expect(reminderService.rollReminder).not.toHaveBeenCalled();
+
+      await expect(processReminderJob(jobPayload(), true)).rejects.toThrow();
+      expect(reminderService.rollReminder).toHaveBeenCalledTimes(1);
+      vi.mocked(sendEmail).mockResolvedValue(undefined);
+    });
   });
 });

@@ -313,7 +313,7 @@ describe('Event Routes', () => {
       expect(res.status).toBe(200);
       const body = (await res.json()) as Record<string, unknown>;
       expect(body.id).toBe(TEST_EVENT_ID);
-      expect(eventService.getEvent).toHaveBeenCalledWith(TEST_USER_ID, TEST_EVENT_ID);
+      expect(eventService.getEvent).toHaveBeenCalledWith(TEST_USER_ID, TEST_EVENT_ID, undefined);
     });
 
     it('should return 404 for non-existent event', async () => {
@@ -442,7 +442,11 @@ describe('Event Routes', () => {
       expect(res.status).toBe(201);
       const body = (await res.json()) as Record<string, unknown>;
       expect(body.id).toBe('duplicate12345678901234567');
-      expect(eventService.duplicateEvent).toHaveBeenCalledWith(TEST_USER_ID, TEST_EVENT_ID);
+      expect(eventService.duplicateEvent).toHaveBeenCalledWith(
+        TEST_USER_ID,
+        TEST_EVENT_ID,
+        undefined,
+      );
     });
   });
 

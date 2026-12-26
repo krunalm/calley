@@ -175,11 +175,13 @@ tasksRouter.patch(
   rateLimit({ limit: 60, windowSeconds: 60, keyPrefix: 'tasks:update', keyFn: userKey }),
   doubleSubmitCsrf,
   validate('param', taskIdParamSchema),
+  validate('query', taskScopeQuerySchema),
   async (c) => {
     const userId = c.get('userId')!;
     const { id } = c.get('validatedParam') as { id: string };
+    const { instanceDate } = c.get('validatedQuery') as TaskScopeQuery;
 
-    const task = await taskService.toggleTask(userId, id);
+    const task = await taskService.toggleTask(userId, id, instanceDate);
     return c.json(task);
   },
 );

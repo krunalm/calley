@@ -3,7 +3,7 @@ import { and, asc, count, eq, ne, sql } from 'drizzle-orm';
 import { DEFAULT_CATEGORY_COLOR, MAX_CATEGORIES_PER_USER } from '@calley/shared';
 
 import { db } from '../db';
-import { calendarCategories, events, tasks } from '../db/schema';
+import { calendarCategories, eventExceptions, events, tasks } from '../db/schema';
 import { AppError } from '../lib/errors';
 import { logger } from '../lib/logger';
 import { sseService } from './sse.service';
@@ -114,6 +114,7 @@ export class CategoryService {
     });
 
     logger.info({ userId, categoryId: created.id }, 'Category created');
+    sseService.emit(userId, 'category:updated', { id: created.id });
 
     return toCategoryResponse(created as CategoryRow);
   }
@@ -223,6 +224,20 @@ export class CategoryService {
         .update(events)
         .set({ categoryId: defaultCategory.id, updatedAt: new Date() })
         .where(and(eq(events.userId, userId), eq(events.categoryId, categoryId)));
+
+      // Individually edited occurrences can name a category of their own.
+      await tx
+        .update(eventExceptions)
+        .set({
+          overrides: sql`${eventExceptions.overrides} || jsonb_build_object('categoryId', ${defaultCategory.id}::text)`,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(eventExceptions.userId, userId),
+            sql`${eventExceptions.overrides}->>'categoryId' = ${categoryId}`,
+          ),
+        );
 
       // Reassign tasks to default category (same reasoning as events above)
       await tx

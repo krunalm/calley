@@ -1,25 +1,19 @@
-import {
-  addDays,
-  format,
-  getHours,
-  getMilliseconds,
-  getMinutes,
-  getSeconds,
-  startOfDay,
-} from 'date-fns';
-import { toZonedTime } from 'date-fns-tz';
-import { and, eq, gt, gte, inArray, isNotNull, isNull, lt } from 'drizzle-orm';
+import { and, eq, gt, gte, inArray, isNotNull, isNull, lt, or, sql } from 'drizzle-orm';
 
 import { db } from '../db';
-import { calendarCategories, eventExceptions, events, reminders, users } from '../db/schema';
+import { calendarCategories, eventExceptions, events, users } from '../db/schema';
 import { AppError } from '../lib/errors';
+import { buildIcs } from '../lib/ics';
 import { logger } from '../lib/logger';
-import { reminderQueue } from '../lib/queue';
+import { occurrenceStart } from '../lib/recurrence-rule';
 import { sanitizeHtml } from '../lib/sanitize';
+import { addLocalDays, dayStart, fromWall, localDay, toWall } from '../lib/zoned-time';
 import { recurrenceService } from './recurrence.service';
 import { reminderService } from './reminder.service';
 import { sseService } from './sse.service';
 
+import type { IcsEvent } from '../lib/ics';
+import type { ExpandedInstance, SeriesDefinition } from './recurrence.service';
 import type { CreateEventInput, EditScope, UpdateEventInput } from '@calley/shared';
 
 // ─── Types ──────────────────────────────────────────────────────────
@@ -37,6 +31,7 @@ interface EventRow {
   color: string | null;
   visibility: string;
   rrule: string | null;
+  timezone: string | null;
   exDates: Date[] | null;
   recurringEventId: string | null;
   originalDate: Date | null;
@@ -58,6 +53,7 @@ interface EventResponse {
   color: string | null;
   visibility: string;
   rrule: string | null;
+  timezone: string | null;
   exDates: string[];
   recurringEventId: string | null;
   originalDate: string | null;
@@ -65,6 +61,8 @@ interface EventResponse {
   updatedAt: string;
   deletedAt: string | null;
 }
+
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 interface EventExceptionRow {
   id: string;
@@ -103,6 +101,7 @@ function toEventResponse(row: EventRow): EventResponse {
     color: row.color,
     visibility: row.visibility,
     rrule: row.rrule,
+    timezone: row.timezone ?? null,
     exDates: (row.exDates ?? []).map((d) => d.toISOString()),
     recurringEventId: row.recurringEventId,
     originalDate: row.originalDate ? row.originalDate.toISOString() : null,
@@ -124,77 +123,23 @@ function toExceptionResponse(row: EventExceptionRow): EventExceptionResponse {
   };
 }
 
-/**
- * Escape a text value for inclusion in an ICS file.
- * Per RFC 5545: backslash, semicolons, commas, and newlines must be escaped.
- *
- * A bare carriage return counts as a line break to every ICS parser, so it has
- * to be folded into the escape too — otherwise a title containing one splits
- * the SUMMARY property and everything after it is read as new iCalendar
- * content, letting a crafted title inject arbitrary properties into the
- * exported file.
- */
-function escapeIcsText(text: string): string {
-  return text
-    .replace(/\\/g, '\\\\')
-    .replace(/;/g, '\\;')
-    .replace(/,/g, '\\,')
-    .replace(/\r\n|\r|\n/g, '\\n');
-}
-
-/**
- * Strip HTML tags to produce plain text for ICS DESCRIPTION.
- */
-function stripHtml(html: string): string {
-  return html.replace(/<[^>]*>/g, '').trim();
-}
-
-/**
- * Fold long lines for ICS output (max 75 octets per line, per RFC 5545 §3.1).
- *
- * The limit is octets, not characters, and a fold may not fall inside a
- * multi-octet character. Slicing by UTF-16 code unit satisfies neither: a title
- * of accented text or emoji produces lines well over 75 octets, and a fold
- * landing between the halves of a surrogate pair emits two lone surrogates,
- * which is not valid UTF-8 at all. Folding is therefore driven by the encoded
- * length of each code point.
- */
-function foldIcsLine(line: string): string {
-  const maxOctets = 75;
-  const encoder = new TextEncoder();
-
-  if (encoder.encode(line).length <= maxOctets) return line;
-
-  const parts: string[] = [];
-  let current = '';
-  let currentOctets = 0;
-  // Continuation lines are prefixed with a space, which itself costs an octet.
-  let budget = maxOctets;
-
-  for (const codePoint of line) {
-    const size = encoder.encode(codePoint).length;
-
-    if (currentOctets + size > budget) {
-      parts.push(current);
-      current = '';
-      currentOctets = 0;
-      budget = maxOctets - 1;
-    }
-
-    current += codePoint;
-    currentOctets += size;
-  }
-
-  if (current) parts.push(current);
-
-  const [first, ...continuations] = parts;
-  return [first, ...continuations.map((part) => ' ' + part)].join('\r\n');
+/** The parts of an event that decide when a series occurs. */
+function seriesOf(event: EventRow): SeriesDefinition {
+  return {
+    rrule: event.rrule!,
+    start: event.startAt,
+    timezone: event.timezone,
+    exDates: event.exDates,
+  };
 }
 
 // ─── Constants ─────────────────────────────────────────────────────
 
 /** Maximum number of exDates a recurring event can accumulate. */
 const MAX_EX_DATES = 500;
+
+/** Maximum number of individually edited occurrences of a recurring event. */
+const MAX_EXCEPTIONS = 500;
 
 // ─── Service ────────────────────────────────────────────────────────
 
@@ -244,7 +189,17 @@ export class EventService {
       isNull(events.deletedAt),
       isNotNull(events.rrule),
       isNull(events.recurringEventId), // Only parent events
-      lt(events.startAt, endDate),
+      or(
+        lt(events.startAt, endDate),
+        // …unless an early occurrence was moved to before the series begins.
+        // Plain identifiers: the query builder would re-alias column references.
+        sql`EXISTS (
+          SELECT 1 FROM event_exceptions ex
+          WHERE ex.recurring_event_id = ${events.id}
+            AND ex.deleted_at IS NULL
+            AND (ex.overrides->>'startAt')::timestamptz < ${end}::timestamptz
+        )`,
+      )!,
     ];
 
     if (categoryIds && categoryIds.length > 0) {
@@ -307,15 +262,24 @@ export class EventService {
   }
 
   /**
-   * Get a single event by ID with ownership check.
+   * Get a single event by ID with ownership check. With `instanceDate`, returns
+   * that occurrence of a recurring event as it appears on the calendar.
    */
-  async getEvent(userId: string, eventId: string): Promise<EventResponse> {
+  async getEvent(
+    userId: string,
+    eventId: string,
+    instanceDate?: string,
+  ): Promise<EventResponse | ExpandedInstance> {
     const event = await db.query.events.findFirst({
       where: and(eq(events.id, eventId), eq(events.userId, userId), isNull(events.deletedAt)),
     });
 
     if (!event) {
       throw new AppError(404, 'NOT_FOUND', 'Event not found');
+    }
+
+    if (instanceDate && event.rrule) {
+      return this.requireInstance(userId, event as EventRow, instanceDate);
     }
 
     return toEventResponse(event as EventRow);
@@ -332,9 +296,10 @@ export class EventService {
     // Sanitize description HTML if present
     const description = data.description ? sanitizeHtml(data.description) : null;
 
-    // Validate RRULE if provided
+    // A series repeats on its owner's calendar, not in UTC.
+    const timezone = data.rrule ? await this.getUserTimezone(userId) : null;
     if (data.rrule) {
-      this.validateRrule(data.rrule);
+      recurrenceService.validateRrule(data.rrule, new Date(data.startAt), timezone);
     }
 
     const event = await db.transaction(async (tx) => {
@@ -352,57 +317,26 @@ export class EventService {
           color: data.color ?? null,
           visibility: data.visibility ?? 'private',
           rrule: data.rrule ?? null,
+          timezone,
         })
         .returning();
 
-      // Create reminder if specified
-      let inlineReminder: typeof reminders.$inferSelect | null = null;
-      if (data.reminder) {
-        const triggerAt = new Date(
-          new Date(data.startAt).getTime() - data.reminder.minutesBefore * 60 * 1000,
-        );
-
-        const [created] = await tx
-          .insert(reminders)
-          .values({
+      const inlineReminder = data.reminder
+        ? await reminderService.insertInlineReminder(
+            tx,
             userId,
-            itemType: 'event',
-            itemId: inserted.id,
-            minutesBefore: data.reminder.minutesBefore,
-            method: data.reminder.method,
-            triggerAt,
-          })
-          .returning();
-        inlineReminder = created;
-      }
+            'event',
+            inserted.id,
+            { ...inserted, start: inserted.startAt },
+            data.reminder,
+          )
+        : null;
 
       return { inserted, inlineReminder };
     });
 
-    // Enqueue BullMQ job for the inline reminder (outside transaction)
-    if (event.inlineReminder) {
-      try {
-        await reminderQueue.add(
-          'send-reminder',
-          {
-            reminderId: event.inlineReminder.id,
-            userId,
-            itemType: 'event',
-            itemId: event.inserted.id,
-            method: event.inlineReminder.method,
-          },
-          {
-            jobId: event.inlineReminder.id,
-            delay: Math.max(0, event.inlineReminder.triggerAt.getTime() - Date.now()),
-          },
-        );
-      } catch (err) {
-        logger.warn(
-          { err, reminderId: event.inlineReminder.id },
-          'Failed to enqueue inline reminder job',
-        );
-      }
-    }
+    // Outside the transaction: the job must not run before the row is visible.
+    if (event.inlineReminder) await reminderService.scheduleReminder(event.inlineReminder);
 
     logger.info({ userId, eventId: event.inserted.id }, 'Event created');
 
@@ -427,7 +361,12 @@ export class EventService {
    * - 'instance': Creates an exception record for the single instance.
    * - 'following': Splits the series — original ends before instanceDate,
    *   new series starts from instanceDate with updates applied.
-   * - 'all': Updates the parent event directly (all instances affected).
+   * - 'all': Updates the parent event (all instances affected).
+   *
+   * Whenever `instanceDate` is given, `startAt`/`endAt` are the new times of THAT
+   * occurrence — which is what the user was looking at when they made the edit.
+   * For 'all' the series is moved by the same amount; taking them as the new start
+   * of the series would delete every occurrence before the one edited.
    */
   async updateEvent(
     userId: string,
@@ -455,45 +394,20 @@ export class EventService {
       sanitizedData.description = sanitizeHtml(sanitizedData.description);
     }
 
-    // Validate RRULE if provided
-    if (sanitizedData.rrule !== undefined && sanitizedData.rrule !== null) {
-      this.validateRrule(sanitizedData.rrule);
+    if (event.rrule !== null && scope === 'instance') {
+      return this.updateInstance(userId, eventId, sanitizedData, instanceDate);
     }
-
-    const isRecurring = event.rrule !== null;
-
-    // `updateEventSchema` can only check startAt < endAt when the client sends
-    // both. A partial patch has to be validated against the stored row, or a
-    // one-sided time change silently persists endAt < startAt. Only the paths
-    // that write both columns are checked: an 'instance' edit stores a delta and
-    // the expander re-anchors endAt to the overridden startAt.
-    if (!isRecurring || !scope || scope === 'all') {
-      this.assertValidTimeRange(event as EventRow, sanitizedData);
+    if (event.rrule !== null && scope === 'following') {
+      return this.updateFollowing(userId, eventId, sanitizedData, instanceDate);
     }
-
-    // Non-recurring event or no scope specified: direct update
-    if (!isRecurring || !scope) {
-      return this.directUpdate(userId, eventId, sanitizedData);
-    }
-
-    // Recurring event with scope
-    switch (scope) {
-      case 'instance':
-        return this.updateInstance(userId, event as EventRow, sanitizedData, instanceDate);
-      case 'following':
-        return this.updateFollowing(userId, event as EventRow, sanitizedData, instanceDate);
-      case 'all':
-        return this.directUpdate(userId, eventId, sanitizedData);
-      default:
-        throw new AppError(400, 'VALIDATION_ERROR', `Invalid scope: ${scope}`);
-    }
+    return this.updateWhole(userId, eventId, sanitizedData, instanceDate);
   }
 
   /**
    * Delete an event. For recurring events, the `scope` parameter determines
    * how the deletion is applied:
    *
-   * - No scope (or non-recurring): Soft delete the event.
+   * - No scope (or non-recurring): Soft delete the event, series included.
    * - 'instance': Adds the instance date to exDates on the parent.
    * - 'following': Sets UNTIL on the parent's RRULE to end before instanceDate.
    * - 'all': Soft deletes the parent and all exceptions.
@@ -512,29 +426,14 @@ export class EventService {
       throw new AppError(404, 'NOT_FOUND', 'Event not found');
     }
 
-    const isRecurring = event.rrule !== null;
-
-    // Non-recurring or no scope: simple soft delete
-    if (!isRecurring || !scope) {
-      await this.softDelete(userId, eventId);
-      logger.info({ userId, eventId }, 'Event deleted');
-      sseService.emit(userId, 'event:deleted', { id: eventId });
-      return;
+    if (event.rrule !== null && scope === 'instance') {
+      await this.deleteInstance(userId, eventId, instanceDate);
+    } else if (event.rrule !== null && scope === 'following') {
+      await this.deleteFollowing(userId, eventId, instanceDate);
+    } else {
+      await this.deleteAll(userId, eventId);
     }
-
-    switch (scope) {
-      case 'instance':
-        await this.deleteInstance(userId, event as EventRow, instanceDate);
-        break;
-      case 'following':
-        await this.deleteFollowing(userId, event as EventRow, instanceDate);
-        break;
-      case 'all':
-        await this.deleteAll(userId, eventId);
-        break;
-      default:
-        throw new AppError(400, 'VALIDATION_ERROR', `Invalid scope: ${scope}`);
-    }
+    await reminderService.resyncItemReminders(userId, 'event', eventId);
 
     logger.info({ userId, eventId, scope }, 'Event deleted');
     sseService.emit(userId, 'event:deleted', { id: eventId, scope });
@@ -542,16 +441,26 @@ export class EventService {
 
   /**
    * Duplicate an event as a new standalone event.
-   * Creates a copy without recurrence settings or parent linkage.
+   * Creates a copy without recurrence settings or parent linkage. For a recurring
+   * event pass `instanceDate` to copy that occurrence rather than the first one.
    */
-  async duplicateEvent(userId: string, eventId: string): Promise<EventResponse> {
-    const event = await db.query.events.findFirst({
+  async duplicateEvent(
+    userId: string,
+    eventId: string,
+    instanceDate?: string,
+  ): Promise<EventResponse> {
+    const stored = await db.query.events.findFirst({
       where: and(eq(events.id, eventId), eq(events.userId, userId), isNull(events.deletedAt)),
     });
 
-    if (!event) {
+    if (!stored) {
       throw new AppError(404, 'NOT_FOUND', 'Event not found');
     }
+
+    const event =
+      instanceDate && stored.rrule
+        ? await this.requireInstance(userId, stored as EventRow, instanceDate)
+        : toEventResponse(stored as EventRow);
 
     const [duplicate] = await db
       .insert(events)
@@ -561,8 +470,8 @@ export class EventService {
         title: event.title,
         description: event.description,
         location: event.location,
-        startAt: event.startAt,
-        endAt: event.endAt,
+        startAt: new Date(event.startAt),
+        endAt: new Date(event.endAt),
         isAllDay: event.isAllDay,
         color: event.color,
         visibility: event.visibility,
@@ -601,15 +510,47 @@ export class EventService {
       throw new AppError(404, 'NOT_FOUND', 'Event not found');
     }
 
-    // All-day events are calendar dates in the user's timezone, so the export
-    // has to resolve the stored UTC instants in that zone or the wrong date
-    // comes out for every non-UTC user.
-    const user = await db.query.users.findFirst({
-      where: eq(users.id, userId),
-      columns: { timezone: true },
+    const row = event as EventRow;
+    // Dates and local times only mean something in a timezone: the series' own, or
+    // for one-off all-day events the user's.
+    const timezone = row.timezone ?? (await this.getUserTimezone(userId));
+    const response = toEventResponse(row);
+    const exceptions = row.rrule ? await this.getExceptionOverrides(userId, [eventId]) : [];
+
+    const toIcs = (e: EventResponse): IcsEvent => ({
+      uid: `${row.id}@calley.app`,
+      title: e.title,
+      description: e.description,
+      location: e.location,
+      start: new Date(e.startAt),
+      end: new Date(e.endAt),
+      isAllDay: e.isAllDay,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
     });
 
-    return this.generateIcs(event as EventRow, user?.timezone || 'UTC');
+    const edited: IcsEvent[] = [];
+    for (const exception of exceptions) {
+      const instance = recurrenceService.getInstance(
+        response,
+        exceptions,
+        new Date(exception.originalDate),
+      );
+      if (!instance) continue;
+      edited.push({
+        ...toIcs(instance as EventResponse),
+        updatedAt: new Date(exception.updatedAt),
+        recurrenceId: new Date(instance.instanceDate),
+      });
+    }
+
+    // Importers match exclusions by exact start, and the series may have changed its
+    // time of day since they were recorded.
+    const exDates = (row.exDates ?? []).map(
+      (d) => new Date(occurrenceStart(row.startAt, timezone, localDay(d.getTime(), timezone))),
+    );
+
+    return buildIcs([{ ...toIcs(response), rrule: row.rrule, exDates }, ...edited], timezone);
   }
 
   // ─── Private Helpers ────────────────────────────────────────────────
@@ -627,73 +568,232 @@ export class EventService {
     }
   }
 
-  /**
-   * RRULE validation using the recurrence service (rrule.js-powered).
-   */
-  private validateRrule(rrule: string): void {
-    recurrenceService.validateRrule(rrule);
+  /** The zone new series repeat in. */
+  private async getUserTimezone(userId: string): Promise<string> {
+    const user = await db.query.users.findFirst({
+      where: eq(users.id, userId),
+      columns: { timezone: true },
+    });
+    return user?.timezone || 'UTC';
   }
 
-  /**
-   * Validate the effective time range of a partial update by merging the patch
-   * with the stored row. All-day events are exempt, matching the create/update
-   * schema refinements.
-   */
-  private assertValidTimeRange(event: EventRow, data: UpdateEventInput): void {
-    if (data.startAt === undefined && data.endAt === undefined) return;
-
-    const isAllDay = data.isAllDay !== undefined ? data.isAllDay : event.isAllDay;
-    if (isAllDay) return;
-
-    const startAt = data.startAt !== undefined ? new Date(data.startAt) : event.startAt;
-    const endAt = data.endAt !== undefined ? new Date(data.endAt) : event.endAt;
-
-    if (endAt.getTime() <= startAt.getTime()) {
-      throw new AppError(422, 'VALIDATION_ERROR', 'End time must be after start time');
+  /** One occurrence of a series as it appears on the calendar, or 404. */
+  private async requireInstance(
+    userId: string,
+    event: EventRow,
+    instanceDate: string,
+  ): Promise<EventResponse & ExpandedInstance> {
+    const instance = recurrenceService.getInstance(
+      toEventResponse(event),
+      await this.getExceptionOverrides(userId, [event.id]),
+      new Date(instanceDate),
+    );
+    if (!instance) {
+      throw new AppError(404, 'NOT_FOUND', 'This occurrence no longer exists');
     }
+    return instance as EventResponse & ExpandedInstance;
   }
 
   /**
-   * Direct update of an event (non-recurring or scope='all').
+   * Read an event for modification, holding a row lock until the transaction ends.
+   *
+   * Series edits are read-modify-write on `exDates` and `rrule`; without the lock
+   * two at once each start from the same value and the second erases the first.
    */
-  private async directUpdate(
+  private async lockEvent(tx: Transaction, userId: string, eventId: string): Promise<EventRow> {
+    const [event] = await tx
+      .select()
+      .from(events)
+      .where(and(eq(events.id, eventId), eq(events.userId, userId), isNull(events.deletedAt)))
+      .for('update');
+
+    if (!event) {
+      throw new AppError(404, 'NOT_FOUND', 'Event not found');
+    }
+    return event as EventRow;
+  }
+
+  /** Validate the occurrence a scoped request refers to and return its date. */
+  private requireOccurrence(event: EventRow, instanceDate: string | undefined): Date {
+    if (!instanceDate) {
+      throw new AppError(
+        400,
+        'VALIDATION_ERROR',
+        'instanceDate is required to change part of a recurring event',
+      );
+    }
+    const date = new Date(instanceDate);
+    if (!event.rrule || !recurrenceService.hasOccurrenceOn(seriesOf(event), date)) {
+      throw new AppError(
+        422,
+        'VALIDATION_ERROR',
+        'instanceDate is not an occurrence of this event',
+      );
+    }
+    return date;
+  }
+
+  /**
+   * Condition matching the override recorded for the occurrence on the local day of
+   * `date`. By day rather than timestamp: the series may have changed its time of
+   * day since the override was stored.
+   */
+  private exceptionOn(event: EventRow, userId: string, date: Date) {
+    const tz = event.timezone ?? 'UTC';
+    const day = localDay(date.getTime(), tz);
+    return and(
+      eq(eventExceptions.recurringEventId, event.id),
+      eq(eventExceptions.userId, userId),
+      isNull(eventExceptions.deletedAt),
+      gte(eventExceptions.originalDate, new Date(dayStart(day, tz))),
+      lt(eventExceptions.originalDate, new Date(dayStart(day + 1, tz))),
+    );
+  }
+
+  /**
+   * End time for an event that starts at `newStart` and lasts as long as
+   * `start`–`end`. All-day events last calendar days, which DST can make 23 or 25
+   * hours long.
+   */
+  private endAfter(
+    newStart: Date,
+    start: Date,
+    end: Date,
+    isAllDay: boolean,
+    timezone: string | null,
+  ): Date {
+    if (!isAllDay) return new Date(newStart.getTime() + end.getTime() - start.getTime());
+    const tz = timezone ?? 'UTC';
+    const length = toWall(end.getTime(), tz) - toWall(start.getTime(), tz);
+    return new Date(fromWall(toWall(newStart.getTime(), tz) + length, tz));
+  }
+
+  /** All-day events may start and end at the same instant; others may not. */
+  private assertValidTimeRange(start: Date, end: Date, isAllDay: boolean): void {
+    if (isAllDay ? end >= start : end > start) return;
+    throw new AppError(422, 'VALIDATION_ERROR', 'End time must be after start time');
+  }
+
+  /**
+   * Keep exDates and overrides pointing at the same occurrences after a series
+   * moved by whole days. Returns the shifted exDates.
+   */
+  private async shiftExceptions(
+    tx: Transaction,
+    userId: string,
+    event: EventRow,
+    dayDelta: number,
+  ): Promise<Date[]> {
+    const exDates = event.exDates ?? [];
+    if (dayDelta === 0) return exDates;
+
+    const tz = event.timezone ?? 'UTC';
+    const shift = (date: Date) => new Date(addLocalDays(date.getTime(), dayDelta, tz));
+
+    const rows = await tx.query.eventExceptions.findMany({
+      where: and(
+        eq(eventExceptions.recurringEventId, event.id),
+        eq(eventExceptions.userId, userId),
+        isNull(eventExceptions.deletedAt),
+      ),
+    });
+    for (const row of rows) {
+      await tx
+        .update(eventExceptions)
+        .set({ originalDate: shift(row.originalDate) })
+        .where(and(eq(eventExceptions.id, row.id), eq(eventExceptions.userId, userId)));
+    }
+    return exDates.map(shift);
+  }
+
+  /**
+   * Update an event as a whole: a one-off event, or every occurrence of a series.
+   * See `updateEvent` for how `instanceDate` changes the meaning of the times.
+   */
+  private async updateWhole(
     userId: string,
     eventId: string,
     data: UpdateEventInput,
+    instanceDate?: string,
   ): Promise<EventResponse> {
-    const [updated] = await db
-      .update(events)
-      .set({
-        ...(data.title !== undefined && { title: data.title }),
-        ...(data.description !== undefined && { description: data.description }),
-        ...(data.location !== undefined && { location: data.location }),
-        ...(data.startAt !== undefined && { startAt: new Date(data.startAt) }),
-        ...(data.endAt !== undefined && { endAt: new Date(data.endAt) }),
-        ...(data.isAllDay !== undefined && { isAllDay: data.isAllDay }),
-        ...(data.categoryId !== undefined && { categoryId: data.categoryId }),
-        ...(data.color !== undefined && { color: data.color }),
-        ...(data.visibility !== undefined && { visibility: data.visibility }),
-        ...(data.rrule !== undefined && { rrule: data.rrule }),
-        updatedAt: new Date(),
-      })
-      .where(and(eq(events.id, eventId), eq(events.userId, userId), isNull(events.deletedAt)))
-      .returning();
+    const userTimezone = data.rrule ? await this.getUserTimezone(userId) : null;
 
-    if (!updated) {
-      throw new AppError(404, 'NOT_FOUND', 'Event not found');
-    }
+    const updated = await db.transaction(async (tx) => {
+      const event = await this.lockEvent(tx, userId, eventId);
+      const isAllDay = data.isAllDay ?? event.isAllDay;
 
-    // Reminders are anchored to startAt, so a reschedule has to move them too.
-    if (data.startAt !== undefined) {
-      await reminderService.resyncItemReminders(userId, 'event', eventId, updated.startAt);
+      let startAt = data.startAt ? new Date(data.startAt) : event.startAt;
+      let endAt = data.endAt ? new Date(data.endAt) : event.endAt;
+      let rrule = event.rrule;
+      let exDates = event.exDates ?? [];
+
+      if (event.rrule && instanceDate && (data.startAt || data.endAt)) {
+        const from = this.requireOccurrence(event, instanceDate);
+        const to = data.startAt ? new Date(data.startAt) : from;
+        const moved = recurrenceService.moveSeries(seriesOf(event), from, to);
+
+        startAt = moved.start;
+        rrule = moved.rrule;
+        exDates = await this.shiftExceptions(tx, userId, event, moved.dayDelta);
+        endAt = data.endAt
+          ? this.endAfter(startAt, to, new Date(data.endAt), isAllDay, event.timezone)
+          : this.endAfter(startAt, event.startAt, event.endAt, isAllDay, event.timezone);
+      }
+      if (data.startAt || data.endAt || data.isAllDay !== undefined) {
+        this.assertValidTimeRange(startAt, endAt, isAllDay);
+      }
+
+      if (data.rrule !== undefined) rrule = data.rrule;
+      const timezone = rrule ? (event.timezone ?? userTimezone ?? 'UTC') : null;
+      if (data.rrule) recurrenceService.validateRrule(data.rrule, startAt, timezone);
+
+      if (event.rrule && !rrule) {
+        // No longer a series: what was recorded about its occurrences goes too, or
+        // it would come back if the event is made to repeat again.
+        exDates = [];
+        await tx
+          .update(eventExceptions)
+          .set({ deletedAt: new Date() })
+          .where(
+            and(
+              eq(eventExceptions.recurringEventId, eventId),
+              eq(eventExceptions.userId, userId),
+              isNull(eventExceptions.deletedAt),
+            ),
+          );
+      }
+
+      const [row] = await tx
+        .update(events)
+        .set({
+          ...(data.title !== undefined && { title: data.title }),
+          ...(data.description !== undefined && { description: data.description }),
+          ...(data.location !== undefined && { location: data.location }),
+          ...(data.categoryId !== undefined && { categoryId: data.categoryId }),
+          ...(data.color !== undefined && { color: data.color }),
+          ...(data.visibility !== undefined && { visibility: data.visibility }),
+          startAt,
+          endAt,
+          isAllDay,
+          rrule,
+          timezone,
+          exDates,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(events.id, eventId), eq(events.userId, userId), isNull(events.deletedAt)))
+        .returning();
+      return row as EventRow;
+    });
+
+    // Reminders are anchored to when the event happens, so they move with it.
+    if (data.startAt !== undefined || data.rrule !== undefined) {
+      await reminderService.resyncItemReminders(userId, 'event', eventId);
     }
 
     logger.info({ userId, eventId }, 'Event updated');
 
-    const response = toEventResponse(updated as EventRow);
-
-    sseService.emit(userId, 'event:updated', { id: response.id, ...data });
-
+    const response = toEventResponse(updated);
+    sseService.emit(userId, 'event:updated', { id: response.id });
     return response;
   }
 
@@ -705,66 +805,94 @@ export class EventService {
    */
   private async updateInstance(
     userId: string,
-    parentEvent: EventRow,
+    eventId: string,
     data: UpdateEventInput,
     instanceDate?: string,
   ): Promise<EventExceptionResponse> {
-    if (!instanceDate) {
-      throw new AppError(
-        400,
-        'VALIDATION_ERROR',
-        'instanceDate is required when editing a single instance',
-      );
-    }
+    // Only the fields that were changed. The rule belongs to the series.
+    const { rrule: _rrule, ...fields } = data;
+    const changes: Record<string, unknown> = Object.fromEntries(
+      Object.entries(fields).filter(([, value]) => value !== undefined),
+    );
 
-    const origDate = new Date(instanceDate);
-    origDate.setMilliseconds(0);
-
-    // Build overrides object containing only the fields that were changed
-    const overrides: Record<string, unknown> = {};
-    if (data.title !== undefined) overrides.title = data.title;
-    if (data.description !== undefined) overrides.description = data.description;
-    if (data.location !== undefined) overrides.location = data.location;
-    if (data.startAt !== undefined) overrides.startAt = data.startAt;
-    if (data.endAt !== undefined) overrides.endAt = data.endAt;
-    if (data.isAllDay !== undefined) overrides.isAllDay = data.isAllDay;
-    if (data.categoryId !== undefined) overrides.categoryId = data.categoryId;
-    if (data.color !== undefined) overrides.color = data.color;
-    if (data.visibility !== undefined) overrides.visibility = data.visibility;
-
-    // Run in a transaction: create exception override (no exDate added;
-    // the expansion logic checks event_exceptions to apply overrides)
     const result = await db.transaction(async (tx) => {
-      // Upsert: soft-delete any existing exception for this instance date, then insert new
-      await tx
-        .update(eventExceptions)
-        .set({ deletedAt: new Date() })
-        .where(
-          and(
-            eq(eventExceptions.recurringEventId, parentEvent.id),
-            eq(eventExceptions.userId, userId),
-            eq(eventExceptions.originalDate, origDate),
-            isNull(eventExceptions.deletedAt),
-          ),
-        );
+      const event = await this.lockEvent(tx, userId, eventId);
+      const date = this.requireOccurrence(event, instanceDate);
 
-      const [exception] = await tx
+      const existing = (await tx.query.eventExceptions.findFirst({
+        where: this.exceptionOn(event, userId, date),
+      })) as EventExceptionRow | undefined;
+
+      const parent = toEventResponse(event);
+      const current = recurrenceService.getInstance(
+        parent,
+        existing ? [toExceptionResponse(existing)] : [],
+        date,
+      );
+      if (!current) {
+        throw new AppError(404, 'NOT_FOUND', 'This occurrence no longer exists');
+      }
+
+      // Built on top of earlier edits to the same occurrence, which stay.
+      const overrides = { ...existing?.overrides, ...changes };
+      const isAllDay = data.isAllDay ?? current.isAllDay;
+      if (data.startAt && !data.endAt) {
+        overrides.endAt = this.endAfter(
+          new Date(data.startAt),
+          new Date(current.startAt),
+          new Date(current.endAt),
+          isAllDay,
+          event.timezone,
+        ).toISOString();
+      }
+      this.assertValidTimeRange(
+        new Date((overrides.startAt as string | undefined) ?? current.startAt),
+        new Date((overrides.endAt as string | undefined) ?? current.endAt),
+        isAllDay,
+      );
+
+      if (existing) {
+        const [row] = await tx
+          .update(eventExceptions)
+          .set({ overrides, updatedAt: new Date() })
+          .where(and(eq(eventExceptions.id, existing.id), eq(eventExceptions.userId, userId)))
+          .returning();
+        return row;
+      }
+
+      const recorded = await tx.$count(
+        eventExceptions,
+        and(eq(eventExceptions.recurringEventId, eventId), isNull(eventExceptions.deletedAt)),
+      );
+      if (recorded >= MAX_EXCEPTIONS) {
+        throw new AppError(
+          422,
+          'VALIDATION_ERROR',
+          'Too many individually edited occurrences on this recurring event',
+        );
+      }
+
+      const [row] = await tx
         .insert(eventExceptions)
         .values({
-          recurringEventId: parentEvent.id,
+          recurringEventId: eventId,
           userId,
-          originalDate: origDate,
+          originalDate: new Date(current.instanceDate),
           overrides,
         })
         .returning();
-
-      return exception;
+      return row;
     });
 
+    if (data.startAt !== undefined) {
+      await reminderService.resyncItemReminders(userId, 'event', eventId);
+    }
+
     logger.info(
-      { userId, parentEventId: parentEvent.id, exceptionId: result.id, instanceDate },
+      { userId, parentEventId: eventId, exceptionId: result.id, instanceDate },
       'Recurring event instance updated (exception override)',
     );
+    sseService.emit(userId, 'event:updated', { id: eventId, scope: 'instance' });
 
     return toExceptionResponse(result as EventExceptionRow);
   }
@@ -776,93 +904,92 @@ export class EventService {
    */
   private async updateFollowing(
     userId: string,
-    parentEvent: EventRow,
+    eventId: string,
     data: UpdateEventInput,
     instanceDate?: string,
   ): Promise<EventResponse> {
-    if (!instanceDate) {
-      throw new AppError(
-        400,
-        'VALIDATION_ERROR',
-        'instanceDate is required when editing following instances',
-      );
-    }
-
-    const splitDate = new Date(instanceDate);
-
-    // The new series starts at the split date unless the edit moves it. Its end
-    // is anchored to that effective start, not to splitDate — otherwise a
-    // startAt-only edit would produce a series with endAt before startAt.
-    const newStartAt = data.startAt ? new Date(data.startAt) : splitDate;
-    const parentDuration = parentEvent.endAt.getTime() - parentEvent.startAt.getTime();
-    const newEndAt = data.endAt
-      ? new Date(data.endAt)
-      : new Date(newStartAt.getTime() + parentDuration);
-
-    if (newEndAt.getTime() <= newStartAt.getTime() && !(data.isAllDay ?? parentEvent.isAllDay)) {
-      throw new AppError(422, 'VALIDATION_ERROR', 'End time must be after start time');
-    }
-
-    // Terminate the original series just before the split date, and compute
-    // the tail's rule with the occurrence budget the original had left — a
-    // verbatim copy would restart a `COUNT=N` counter and resurrect occurrences
-    // the original series had already consumed.
-    const { head: updatedRrule, tail: tailRrule } = recurrenceService.splitSeriesAt(
-      parentEvent.rrule!,
-      parentEvent.startAt,
-      splitDate,
-    );
-
-    if (tailRrule === null) {
-      throw new AppError(
-        422,
-        'VALIDATION_ERROR',
-        'This series has no occurrences on or after the selected date',
-      );
-    }
-
-    // Everything the user already did to the tail of the series has to move
-    // with it. The old parent stops generating occurrences at UNTIL, so an
-    // exclusion or a per-instance override left behind on it is dead state:
-    // a deleted occurrence would reappear under the new series, and an edited
-    // one would silently revert to the series defaults.
-    const splitMs = splitDate.getTime();
-    const parentExDates = (parentEvent.exDates as Date[] | null) ?? [];
-    const retainedExDates = parentExDates.filter((d) => d.getTime() < splitMs);
-    const migratedExDates = parentExDates.filter((d) => d.getTime() >= splitMs);
-
-    // Create a new series starting from splitDate with updates
     const result = await db.transaction(async (tx) => {
-      // Update original series to end at UNTIL
+      const event = await this.lockEvent(tx, userId, eventId);
+      const splitDate = this.requireOccurrence(event, instanceDate);
+      const series = seriesOf(event);
+      const { timezone } = event;
+      const tz = timezone ?? 'UTC';
+
+      const before = recurrenceService.occurrencesBefore(series, splitDate);
+      // "This and following" from the first occurrence is the whole series. Splitting
+      // would leave behind an original with nothing in it.
+      if (before === 'none') return null;
+
+      const { head, tail } = recurrenceService.splitSeriesAt(
+        event.rrule!,
+        event.startAt,
+        splitDate,
+        timezone,
+      );
+      if (tail === null) {
+        throw new AppError(
+          422,
+          'VALIDATION_ERROR',
+          'This series has no occurrences on or after the selected date',
+        );
+      }
+
+      // The new series starts at the split occurrence unless the edit moves it.
+      const isAllDay = data.isAllDay ?? event.isAllDay;
+      const startAt = data.startAt ? new Date(data.startAt) : splitDate;
+      const endAt = data.endAt
+        ? new Date(data.endAt)
+        : this.endAfter(startAt, event.startAt, event.endAt, isAllDay, timezone);
+      this.assertValidTimeRange(startAt, endAt, isAllDay);
+
+      const moved = recurrenceService.moveSeries(
+        { ...series, rrule: tail, start: splitDate },
+        splitDate,
+        startAt,
+      );
+      const rrule = data.rrule !== undefined ? data.rrule : moved.rrule;
+      if (data.rrule) recurrenceService.validateRrule(data.rrule, startAt, timezone);
+
+      // Everything the user already did to the tail of the series has to move
+      // with it. The old parent stops generating occurrences at UNTIL, so an
+      // exclusion or a per-instance override left behind on it is dead state:
+      // a deleted occurrence would reappear under the new series, and an edited
+      // one would silently revert to the series defaults.
+      const splitDayStart = dayStart(localDay(splitDate.getTime(), tz), tz);
+      const exDates = event.exDates ?? [];
+      const retained = exDates.filter((d) => d.getTime() < splitDayStart);
+      const migrated = exDates.filter((d) => d.getTime() >= splitDayStart);
+
       await tx
         .update(events)
-        .set({ rrule: updatedRrule, exDates: retainedExDates, updatedAt: new Date() })
-        .where(
-          and(
-            eq(events.id, parentEvent.id),
-            eq(events.userId, parentEvent.userId),
-            isNull(events.deletedAt),
-          ),
-        );
+        .set({
+          rrule: head,
+          exDates: retained,
+          updatedAt: new Date(),
+          // Every earlier occurrence had already been deleted.
+          ...(before === 'excluded' && { deletedAt: new Date() }),
+        })
+        .where(and(eq(events.id, eventId), eq(events.userId, userId), isNull(events.deletedAt)));
 
-      // Create new series with updated fields
-      const [newSeries] = await tx
+      const [created] = await tx
         .insert(events)
         .values({
           userId,
-          categoryId: data.categoryId ?? parentEvent.categoryId,
-          title: data.title ?? parentEvent.title,
-          description: data.description !== undefined ? data.description : parentEvent.description,
-          location: data.location !== undefined ? data.location : parentEvent.location,
-          startAt: newStartAt,
-          endAt: newEndAt,
-          isAllDay: data.isAllDay !== undefined ? data.isAllDay : parentEvent.isAllDay,
-          color: data.color !== undefined ? data.color : parentEvent.color,
-          visibility: data.visibility ?? parentEvent.visibility,
-          rrule: data.rrule !== undefined ? data.rrule : tailRrule,
-          exDates: migratedExDates,
+          categoryId: data.categoryId ?? event.categoryId,
+          title: data.title ?? event.title,
+          description: data.description !== undefined ? data.description : event.description,
+          location: data.location !== undefined ? data.location : event.location,
+          startAt,
+          endAt,
+          isAllDay,
+          color: data.color !== undefined ? data.color : event.color,
+          visibility: data.visibility ?? event.visibility,
+          rrule,
+          timezone: rrule ? tz : null,
+          exDates: rrule ? migrated : [],
         })
         .returning();
+      let newSeries = created as EventRow;
 
       // Re-point per-instance overrides at or after the split onto the new
       // series so the edits they carry keep applying.
@@ -871,32 +998,39 @@ export class EventService {
         .set({ recurringEventId: newSeries.id, updatedAt: new Date() })
         .where(
           and(
-            eq(eventExceptions.recurringEventId, parentEvent.id),
+            eq(eventExceptions.recurringEventId, eventId),
             eq(eventExceptions.userId, userId),
             isNull(eventExceptions.deletedAt),
-            gte(eventExceptions.originalDate, splitDate),
+            gte(eventExceptions.originalDate, new Date(splitDayStart)),
           ),
         );
 
+      if (rrule && moved.dayDelta !== 0) {
+        const shifted = await this.shiftExceptions(tx, userId, newSeries, moved.dayDelta);
+        const [row] = await tx
+          .update(events)
+          .set({ exDates: shifted })
+          .where(and(eq(events.id, newSeries.id), eq(events.userId, userId)))
+          .returning();
+        newSeries = row as EventRow;
+      }
+
+      await reminderService.copyReminders(tx, userId, 'event', eventId, newSeries.id, startAt);
       return newSeries;
     });
 
+    if (!result) return this.updateWhole(userId, eventId, data, instanceDate);
+
+    await reminderService.resyncItemReminders(userId, 'event', eventId);
+    await reminderService.resyncItemReminders(userId, 'event', result.id);
+
     logger.info(
-      { userId, parentEventId: parentEvent.id, newSeriesId: result.id, instanceDate },
+      { userId, parentEventId: eventId, newSeriesId: result.id, instanceDate },
       'Recurring event series split',
     );
+    sseService.emit(userId, 'event:updated', { id: eventId, scope: 'following' });
 
-    return toEventResponse(result as EventRow);
-  }
-
-  /**
-   * Soft delete a single event (or non-recurring event).
-   */
-  private async softDelete(userId: string, eventId: string): Promise<void> {
-    await db
-      .update(events)
-      .set({ deletedAt: new Date() })
-      .where(and(eq(events.id, eventId), eq(events.userId, userId), isNull(events.deletedAt)));
+    return toEventResponse(result);
   }
 
   /**
@@ -906,119 +1040,88 @@ export class EventService {
    */
   private async deleteInstance(
     userId: string,
-    event: EventRow,
+    eventId: string,
     instanceDate?: string,
   ): Promise<void> {
-    if (!instanceDate) {
-      throw new AppError(
-        400,
-        'VALIDATION_ERROR',
-        'instanceDate is required when deleting a single instance',
-      );
-    }
-
-    const origDate = new Date(instanceDate);
-    origDate.setMilliseconds(0);
-    const parentId = event.recurringEventId ?? event.id;
-
     await db.transaction(async (tx) => {
-      // Soft-delete any exception override for this instance
+      const event = await this.lockEvent(tx, userId, eventId);
+      const date = this.requireOccurrence(event, instanceDate);
+      date.setMilliseconds(0);
+
       await tx
         .update(eventExceptions)
         .set({ deletedAt: new Date() })
-        .where(
-          and(
-            eq(eventExceptions.recurringEventId, parentId),
-            eq(eventExceptions.userId, userId),
-            eq(eventExceptions.originalDate, origDate),
-            isNull(eventExceptions.deletedAt),
-          ),
+        .where(this.exceptionOn(event, userId, date));
+
+      const tz = event.timezone ?? 'UTC';
+      const exDates = event.exDates ?? [];
+      const day = localDay(date.getTime(), tz);
+      if (exDates.some((d) => localDay(d.getTime(), tz) === day)) return;
+
+      if (exDates.length >= MAX_EX_DATES) {
+        throw new AppError(
+          422,
+          'VALIDATION_ERROR',
+          'Too many excluded dates on this recurring event. Consider deleting the series and creating a new one.',
         );
-
-      // Add to parent's exDates so the instance is excluded from expansion
-      const parent = await tx.query.events.findFirst({
-        where: and(eq(events.id, parentId), eq(events.userId, userId), isNull(events.deletedAt)),
-      });
-
-      if (parent) {
-        const currentExDates = (parent.exDates as Date[] | null) ?? [];
-        if (currentExDates.length >= MAX_EX_DATES) {
-          throw new AppError(
-            422,
-            'VALIDATION_ERROR',
-            'Too many excluded dates on this recurring event. Consider deleting the series and creating a new one.',
-          );
-        }
-        const newExDates = [...currentExDates, origDate];
-
-        await tx
-          .update(events)
-          .set({ exDates: newExDates, updatedAt: new Date() })
-          .where(and(eq(events.id, parentId), eq(events.userId, userId), isNull(events.deletedAt)));
       }
+
+      await tx
+        .update(events)
+        .set({ exDates: [...exDates, date], updatedAt: new Date() })
+        .where(and(eq(events.id, eventId), eq(events.userId, userId), isNull(events.deletedAt)));
     });
   }
 
   /**
    * Delete this and all following instances of a recurring event.
-   * Sets UNTIL on the parent's RRULE to end before instanceDate.
-   * Also soft deletes exception records for dates >= instanceDate.
+   * Ends the parent's RRULE before instanceDate and soft deletes the overrides
+   * from there on. If nothing is left before it, the series itself is deleted.
    */
   private async deleteFollowing(
     userId: string,
-    event: EventRow,
+    eventId: string,
     instanceDate?: string,
   ): Promise<void> {
-    if (!instanceDate) {
-      throw new AppError(
-        400,
-        'VALIDATION_ERROR',
-        'instanceDate is required when deleting following instances',
-      );
-    }
+    const isWholeSeries = await db.transaction(async (tx) => {
+      const event = await this.lockEvent(tx, userId, eventId);
+      const splitDate = this.requireOccurrence(event, instanceDate);
+      if (recurrenceService.occurrencesBefore(seriesOf(event), splitDate) !== 'some') return true;
 
-    const splitDate = new Date(instanceDate);
-    const parentId = event.recurringEventId ?? event.id;
-
-    await db.transaction(async (tx) => {
-      const parent = await tx.query.events.findFirst({
-        where: and(eq(events.id, parentId), eq(events.userId, userId), isNull(events.deletedAt)),
-      });
-
-      if (!parent || !parent.rrule) return;
-
-      // Terminate the series just before the split date
-      const updatedRrule = recurrenceService.terminateSeriesAt(parent.rrule, splitDate);
-
+      const tz = event.timezone ?? 'UTC';
       await tx
         .update(events)
-        .set({ rrule: updatedRrule, updatedAt: new Date() })
-        .where(and(eq(events.id, parentId), eq(events.userId, userId), isNull(events.deletedAt)));
+        .set({
+          rrule: recurrenceService.terminateSeriesAt(event.rrule!, splitDate, tz),
+          updatedAt: new Date(),
+        })
+        .where(and(eq(events.id, eventId), eq(events.userId, userId), isNull(events.deletedAt)));
 
-      // Soft delete exception overrides for dates >= instanceDate
+      const splitDayStart = dayStart(localDay(splitDate.getTime(), tz), tz);
       await tx
         .update(eventExceptions)
         .set({ deletedAt: new Date() })
         .where(
           and(
-            eq(eventExceptions.recurringEventId, parentId),
+            eq(eventExceptions.recurringEventId, eventId),
             eq(eventExceptions.userId, userId),
             isNull(eventExceptions.deletedAt),
-            gte(eventExceptions.originalDate, splitDate),
+            gte(eventExceptions.originalDate, new Date(splitDayStart)),
           ),
         );
+      return false;
     });
+
+    if (isWholeSeries) await this.deleteAll(userId, eventId);
   }
 
   /**
-   * Delete all instances of a recurring event.
-   * Soft deletes the parent and all exception overrides.
+   * Soft delete an event, along with all per-occurrence overrides if it recurs.
    */
   private async deleteAll(userId: string, eventId: string): Promise<void> {
     const now = new Date();
 
     await db.transaction(async (tx) => {
-      // Soft delete all exception overrides from event_exceptions
       await tx
         .update(eventExceptions)
         .set({ deletedAt: now })
@@ -1030,112 +1133,11 @@ export class EventService {
           ),
         );
 
-      // Soft delete the parent event
       await tx
         .update(events)
         .set({ deletedAt: now })
         .where(and(eq(events.id, eventId), eq(events.userId, userId), isNull(events.deletedAt)));
     });
-  }
-
-  /**
-   * Generate an ICS (iCalendar) file for a single event.
-   * Follows RFC 5545 format.
-   */
-  private generateIcs(event: EventRow, timezone: string): string {
-    const lines: string[] = [];
-
-    lines.push('BEGIN:VCALENDAR');
-    lines.push('VERSION:2.0');
-    lines.push('PRODID:-//Calley//Calley Calendar//EN');
-    lines.push('CALSCALE:GREGORIAN');
-    lines.push('METHOD:PUBLISH');
-
-    lines.push('BEGIN:VEVENT');
-    lines.push(`UID:${event.id}@calley.app`);
-
-    // Format dates for ICS
-    if (event.isAllDay) {
-      // All-day events are dates on the user's calendar, not UTC instants: the
-      // UTC slice of the stored timestamps is the wrong date for every
-      // non-UTC timezone. The zoned start is the event's first calendar day.
-      //
-      // DTEND is exclusive (RFC 5545 §3.6.1). Two storage shapes are in use:
-      // a midnight-to-midnight end is already exclusive, while an
-      // end-of-last-day (23:59:59.999) end needs the following date — otherwise
-      // a single-day all-day event exports DTSTART == DTEND and importers
-      // produce a zero-length (or rejected) event.
-      const zonedStart = toZonedTime(event.startAt, timezone);
-      const zonedEnd = toZonedTime(event.endAt, timezone);
-
-      const startStr = format(zonedStart, 'yyyyMMdd');
-
-      const endIsExactMidnight =
-        getHours(zonedEnd) === 0 &&
-        getMinutes(zonedEnd) === 0 &&
-        getSeconds(zonedEnd) === 0 &&
-        getMilliseconds(zonedEnd) === 0;
-      const exclusiveEnd = endIsExactMidnight ? zonedEnd : startOfDay(addDays(zonedEnd, 1));
-      const endStr = format(exclusiveEnd, 'yyyyMMdd');
-
-      lines.push(`DTSTART;VALUE=DATE:${startStr}`);
-      lines.push(`DTEND;VALUE=DATE:${endStr}`);
-    } else {
-      const startStr = event.startAt
-        .toISOString()
-        .replace(/[-:]/g, '')
-        .replace(/\.\d{3}/, '');
-      const endStr = event.endAt
-        .toISOString()
-        .replace(/[-:]/g, '')
-        .replace(/\.\d{3}/, '');
-      lines.push(`DTSTART:${startStr}`);
-      lines.push(`DTEND:${endStr}`);
-    }
-
-    const createdStr = event.createdAt
-      .toISOString()
-      .replace(/[-:]/g, '')
-      .replace(/\.\d{3}/, '');
-    const updatedStr = event.updatedAt
-      .toISOString()
-      .replace(/[-:]/g, '')
-      .replace(/\.\d{3}/, '');
-    lines.push(`DTSTAMP:${updatedStr}`);
-    lines.push(`CREATED:${createdStr}`);
-    lines.push(`LAST-MODIFIED:${updatedStr}`);
-
-    lines.push(`SUMMARY:${escapeIcsText(event.title)}`);
-
-    if (event.description) {
-      lines.push(`DESCRIPTION:${escapeIcsText(stripHtml(event.description))}`);
-    }
-
-    if (event.location) {
-      lines.push(`LOCATION:${escapeIcsText(event.location)}`);
-    }
-
-    if (event.rrule) {
-      lines.push(`RRULE:${event.rrule}`);
-    }
-
-    // Add exDates
-    if (event.exDates && event.exDates.length > 0) {
-      const exDateStrs = event.exDates.map((d) =>
-        d
-          .toISOString()
-          .replace(/[-:]/g, '')
-          .replace(/\.\d{3}/, ''),
-      );
-      lines.push(`EXDATE:${exDateStrs.join(',')}`);
-    }
-
-    lines.push(`STATUS:CONFIRMED`);
-    lines.push('END:VEVENT');
-    lines.push('END:VCALENDAR');
-
-    // Fold long lines and join with CRLF per RFC 5545
-    return lines.map(foldIcsLine).join('\r\n') + '\r\n';
   }
 }
 

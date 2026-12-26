@@ -122,7 +122,12 @@ vi.mock('../../lib/csrf', () => ({
   setCsrfCookie: vi.fn(),
   clearCsrfCookie: vi.fn(),
 }));
-vi.mock('../../lib/oauth', () => ({ googleOAuth: {}, githubOAuth: {} }));
+vi.mock('../../lib/oauth', () => ({
+  googleOAuth: {},
+  githubOAuth: {},
+  isGoogleOAuthConfigured: false,
+  isGithubOAuthConfigured: false,
+}));
 vi.mock('../../services/reminder.service', () => ({ reminderService: {} }));
 vi.mock('../../services/search.service', () => ({ searchService: {} }));
 vi.mock('../../services/sse.service', () => ({ sseService: {} }));
@@ -164,7 +169,11 @@ describe('Authorization — API Integration Tests', () => {
       const body = (await res.json()) as { error: { code: string } };
       expect(body.error.code).toBe('NOT_FOUND');
       // Verify service was called with the requesting user's ID, not the resource owner
-      expect(eventService.getEvent).toHaveBeenCalledWith(TEST_USER_ID, OTHER_USER_EVENT_ID);
+      expect(eventService.getEvent).toHaveBeenCalledWith(
+        TEST_USER_ID,
+        OTHER_USER_EVENT_ID,
+        undefined,
+      );
     });
 
     it("should return 404 when accessing another user's task", async () => {

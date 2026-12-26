@@ -1,9 +1,9 @@
 import { zodResolver } from '@hookform/resolvers/zod';
-import { useSearch } from '@tanstack/react-router';
+import { Link, useSearch } from '@tanstack/react-router';
 import { parseISO } from 'date-fns';
 import { formatInTimeZone } from 'date-fns-tz';
 import { Link2, Link2Off, Loader2 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useForm } from 'react-hook-form';
 
 import { changePasswordSchema, updateProfileSchema } from '@calley/shared';
@@ -77,7 +77,7 @@ function ProfileForm() {
     register,
     handleSubmit,
     reset,
-    formState: { errors, isDirty, isSubmitting },
+    formState: { errors, isDirty },
   } = useForm<UpdateProfileInput>({
     resolver: zodResolver(updateProfileSchema),
     defaultValues: user
@@ -106,16 +106,28 @@ function ProfileForm() {
     }
   }, [user, reset]);
 
-  const timezones = useMemo(() => getTimezoneList(), []);
+  // Browsers leave out UTC and the other names of a zone, one of which may be set
+  const current = user?.timezone ?? 'UTC';
+  const timezones = useMemo(
+    () => [...new Set([...getTimezoneList(), 'UTC', current])].sort(),
+    [current],
+  );
   const [timezoneSearch, setTimezoneSearch] = useState('');
   const filteredTimezones = useMemo(() => {
     if (!timezoneSearch) return timezones;
-    const lower = timezoneSearch.toLowerCase();
+    const lower = timezoneSearch.trim().toLowerCase().replace(/ /g, '_');
     return timezones.filter((tz) => tz.toLowerCase().includes(lower));
   }, [timezones, timezoneSearch]);
 
-  const onSubmit = async (data: UpdateProfileInput) => {
-    await updateProfile.mutateAsync(data);
+  // The selects save by themselves
+  const onSubmit = ({ name }: UpdateProfileInput) => {
+    updateProfile.mutate(
+      { name },
+      {
+        onSuccess: ({ name, timezone, weekStart, timeFormat }) =>
+          reset({ name, timezone, weekStart, timeFormat }),
+      },
+    );
   };
 
   if (!user) return null;
@@ -205,6 +217,11 @@ function ProfileForm() {
               <div className="px-2 pb-2">
                 <Input
                   placeholder="Search timezones..."
+                  aria-label="Search timezones"
+                  // Otherwise the list takes each letter as a jump to an option
+                  onKeyDown={(e) => {
+                    if (e.key.length === 1) e.stopPropagation();
+                  }}
                   value={timezoneSearch}
                   onChange={(e) => setTimezoneSearch(e.target.value)}
                   className="h-8"
@@ -259,8 +276,8 @@ function ProfileForm() {
 
         {/* Save button for name changes */}
         {isDirty && (
-          <Button type="submit" disabled={isSubmitting}>
-            {isSubmitting ? 'Saving...' : 'Save changes'}
+          <Button type="submit" disabled={updateProfile.isPending}>
+            {updateProfile.isPending ? 'Saving...' : 'Save changes'}
           </Button>
         )}
       </form>
@@ -295,11 +312,25 @@ function ChangePasswordForm() {
     }
   };
 
-  // Don't show for OAuth-only users (no password set)
-  // We check if user has no avatar and no password - but we can't check password from frontend.
-  // The backend will return an error if they try. For UX, we'll still show it but the
-  // backend handles the "no password" case.
   if (!user) return null;
+
+  if (!user.hasPassword) {
+    return (
+      <div className="space-y-6">
+        <Separator />
+        <div>
+          <h2 className="text-lg font-semibold">Password</h2>
+          <p className="text-sm text-[var(--muted-foreground)]">
+            You sign in with a connected account and have no password. To add one, sign out and use{' '}
+            <Link to="/forgot-password" className="underline">
+              Forgot password
+            </Link>{' '}
+            with {user.email}.
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -381,13 +412,14 @@ const OAUTH_RESULT_MESSAGES: Record<string, { tone: 'success' | 'error'; text: s
 
 function ConnectedAccounts() {
   const { data: user } = useCurrentUser();
-  const { data: accounts = [], isLoading } = useOAuthAccounts();
+  const { data: accounts } = useOAuthAccounts();
   const unlinkAccount = useUnlinkOAuthAccount();
   const timezone = user?.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
   const search = useSearch({ strict: false }) as { oauth?: string };
   const oauthResult = search.oauth ? OAUTH_RESULT_MESSAGES[search.oauth] : undefined;
 
-  if (isLoading) return null;
+  // Not yet, or not able to say: offering to connect a connected account would mislead
+  if (!accounts) return null;
 
   const providerIcon = (provider: string) => {
     switch (provider) {
@@ -530,12 +562,29 @@ function ConnectedAccounts() {
 
 function DeleteAccountSection() {
   const [dialogOpen, setDialogOpen] = useState(false);
-  const [password, setPassword] = useState('');
+  const [confirmation, setConfirmation] = useState('');
+  const { data: user } = useCurrentUser();
   const deleteAccount = useDeleteAccount();
 
-  const handleDelete = useCallback(async () => {
-    await deleteAccount.mutateAsync({ password });
-  }, [deleteAccount, password]);
+  if (!user) return null;
+  // Whoever signs in through a provider has no password to give
+  const { hasPassword, email } = user;
+  const isConfirmed = hasPassword
+    ? confirmation !== ''
+    : confirmation.trim().toLowerCase() === email.toLowerCase();
+
+  const handleDelete = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isConfirmed) return;
+    deleteAccount.mutate(
+      hasPassword ? { password: confirmation } : { confirmEmail: confirmation.trim() },
+    );
+  };
+
+  const handleOpenChange = (open: boolean) => {
+    setDialogOpen(open);
+    setConfirmation('');
+  };
 
   return (
     <div className="space-y-6">
@@ -552,7 +601,7 @@ function DeleteAccountSection() {
         Delete account
       </Button>
 
-      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+      <Dialog open={dialogOpen} onOpenChange={handleOpenChange}>
         <DialogContent className="sm:max-w-[400px]">
           <DialogHeader>
             <DialogTitle>Delete account</DialogTitle>
@@ -561,24 +610,27 @@ function DeleteAccountSection() {
               will be deleted.
             </DialogDescription>
           </DialogHeader>
-          <div className="space-y-2 py-2">
-            <Label htmlFor="delete-password">Enter your password to confirm</Label>
+          <form id="delete-account" onSubmit={handleDelete} className="space-y-2 py-2">
+            <Label htmlFor="delete-confirmation">
+              {hasPassword ? 'Enter your password to confirm' : `Enter ${email} to confirm`}
+            </Label>
             <Input
-              id="delete-password"
-              type="password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              autoComplete="current-password"
+              id="delete-confirmation"
+              type={hasPassword ? 'password' : 'email'}
+              value={confirmation}
+              onChange={(e) => setConfirmation(e.target.value)}
+              autoComplete={hasPassword ? 'current-password' : 'off'}
             />
-          </div>
+          </form>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setDialogOpen(false)}>
+            <Button variant="outline" onClick={() => handleOpenChange(false)}>
               Cancel
             </Button>
             <Button
+              type="submit"
+              form="delete-account"
               variant="destructive"
-              onClick={handleDelete}
-              disabled={!password || deleteAccount.isPending}
+              disabled={!isConfirmed || deleteAccount.isPending}
             >
               {deleteAccount.isPending ? (
                 <>

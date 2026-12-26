@@ -27,6 +27,7 @@ function makeEvent(overrides: Partial<Event> = {}): Event {
     categoryId: 'cat_default_001',
     visibility: 'private',
     rrule: null,
+    timezone: null,
     exDates: [],
     recurringEventId: null,
     originalDate: null,

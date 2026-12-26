@@ -101,7 +101,12 @@ vi.mock('../../lib/csrf', () => ({
   setCsrfCookie: vi.fn(),
   clearCsrfCookie: vi.fn(),
 }));
-vi.mock('../../lib/oauth', () => ({ googleOAuth: {}, githubOAuth: {} }));
+vi.mock('../../lib/oauth', () => ({
+  googleOAuth: {},
+  githubOAuth: {},
+  isGoogleOAuthConfigured: false,
+  isGithubOAuthConfigured: false,
+}));
 vi.mock('../../services/event.service', () => ({ eventService: {} }));
 vi.mock('../../services/category.service', () => ({ categoryService: {} }));
 vi.mock('../../services/reminder.service', () => ({ reminderService: {} }));
@@ -210,7 +215,7 @@ describe('Task Routes — API Integration', () => {
       expect(res.status).toBe(200);
       const body = (await res.json()) as Record<string, unknown>;
       expect(body.status).toBe('done');
-      expect(taskService.toggleTask).toHaveBeenCalledWith(TEST_USER_ID, TEST_TASK_ID);
+      expect(taskService.toggleTask).toHaveBeenCalledWith(TEST_USER_ID, TEST_TASK_ID, undefined);
     });
 
     it('should reorder tasks', async () => {

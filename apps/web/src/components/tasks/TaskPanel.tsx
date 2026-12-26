@@ -1,17 +1,11 @@
-import {
-  closestCenter,
-  DndContext,
-  DragOverlay,
-  MouseSensor,
-  TouchSensor,
-  useSensor,
-  useSensors,
-} from '@dnd-kit/core';
+import { useDndMonitor } from '@dnd-kit/core';
 import { arrayMove } from '@dnd-kit/sortable';
 import { CheckSquare, ListChecks, Plus, Trash2, X } from 'lucide-react';
 import { useCallback, useMemo, useState } from 'react';
 
+import { CalendarLoadError } from '@/components/calendar/CalendarLoadError';
 import { TaskPanelSkeleton } from '@/components/skeletons/CalendarSkeletons';
+import { announce } from '@/components/ui/aria-live-region';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -34,9 +28,10 @@ import { useUIStore } from '@/stores/ui-store';
 import { TaskFilter } from './TaskFilter';
 import { TaskGroup } from './TaskGroup';
 
+import type { DragItem } from '@/lib/calendar-dnd';
 import type { TaskFilter as TaskFilterType } from '@/types/filters';
 import type { Task } from '@calley/shared';
-import type { DragEndEvent, DragStartEvent } from '@dnd-kit/core';
+import type { DragEndEvent } from '@dnd-kit/core';
 
 export function TaskPanel() {
   const isOpen = useCalendarStore((s) => s.isTaskPanelOpen);
@@ -63,9 +58,6 @@ export function TaskPanel() {
   const bulkComplete = useBulkCompleteTasks();
   const bulkDelete = useBulkDeleteTasks();
 
-  // DnD state
-  const [activeTask, setActiveTask] = useState<Task | null>(null);
-
   // Build filters
   const filters = useMemo<TaskFilterType>(() => {
     const f: TaskFilterType = { sort: 'sort_order' };
@@ -75,92 +67,86 @@ export function TaskPanel() {
     return f;
   }, [priorityFilter]);
 
-  const { grouped, isLoading } = useGroupedTasks(filters);
+  const { grouped, isLoading, isLoadingError, refetch } = useGroupedTasks(filters);
 
-  // All non-completed task IDs for "select all"
+  // Everything that can be selected: what is on screen, so that a bulk action never
+  // reaches a task that a filter has hidden since it was ticked
   const allTaskIds = useMemo(
     () => [
       ...grouped.overdue.map((t) => t.id),
       ...grouped.today.map((t) => t.id),
       ...grouped.upcoming.map((t) => t.id),
       ...grouped.noDate.map((t) => t.id),
+      ...(showCompleted ? grouped.completed.map((t) => t.id) : []),
     ],
-    [grouped],
+    [grouped, showCompleted],
   );
-
-  // Configure DnD sensors
-  const mouseSensor = useSensor(MouseSensor, {
-    activationConstraint: { distance: 5 },
-  });
-  const touchSensor = useSensor(TouchSensor, {
-    activationConstraint: { delay: 200, tolerance: 5 },
-  });
-  const sensors = useSensors(mouseSensor, touchSensor);
+  const selected = useMemo(
+    () => new Set(allTaskIds.filter((id) => selectedIds.has(id))),
+    [allTaskIds, selectedIds],
+  );
+  const allSelected = allTaskIds.length > 0 && selected.size === allTaskIds.length;
 
   const handleNewTask = useCallback(() => {
     openTaskDrawer();
   }, [openTaskDrawer]);
 
-  // DnD handlers for sortable reorder within groups
-  const handleDragStart = useCallback((event: DragStartEvent) => {
-    const data = event.active.data.current as { task: Task; type: string } | undefined;
-    if (data?.task) {
-      setActiveTask(data.task);
-    }
-  }, []);
+  // ─── Reordering ─────────────────────────────────────────────────
 
-  const handleDragEnd = useCallback(
-    (event: DragEndEvent) => {
-      setActiveTask(null);
-
-      const { active, over } = event;
-      if (!over || active.id === over.id) return;
-
-      const activeData = active.data.current as { task: Task; type: string } | undefined;
-      if (activeData?.type !== 'task-reorder') return;
-
-      // Find which group both items are in and compute new order
-      const allGroups = [grouped.today, grouped.overdue, grouped.upcoming, grouped.noDate];
-
-      for (const groupTasks of allGroups) {
-        const oldIndex = groupTasks.findIndex((t) => t.id === active.id);
-        const newIndex = groupTasks.findIndex((t) => t.id === over.id);
-
-        if (oldIndex !== -1 && newIndex !== -1) {
-          const reordered = arrayMove(groupTasks, oldIndex, newIndex);
-          reorderTasks.mutate(reordered.map((t) => t.id));
-          break;
-        }
-      }
+  const { mutate: saveOrder } = reorderTasks;
+  /** Put a task where another one of its group is now. */
+  const moveTask = useCallback(
+    (taskId: string, toIndexIn: (group: Task[], from: number) => number) => {
+      const group = [grouped.today, grouped.noDate].find((g) => g.some((t) => t.id === taskId));
+      if (!group) return;
+      const from = group.findIndex((t) => t.id === taskId);
+      const to = toIndexIn(group, from);
+      if (to < 0 || to >= group.length || to === from) return;
+      saveOrder(arrayMove(group, from, to).map((t) => t.id));
+      announce(`${group[from].title} moved to position ${to + 1} of ${group.length}`);
     },
-    [grouped, reorderTasks],
+    [grouped, saveOrder],
   );
+
+  const handleMoveByKey = useCallback(
+    (task: Task, step: -1 | 1) => moveTask(task.id, (_, from) => from + step),
+    [moveTask],
+  );
+
+  // Drags share one context with the calendar, which handles drops on a day
+  useDndMonitor({
+    onDragEnd: ({ active, over }: DragEndEvent) => {
+      const item = active.data.current as DragItem | undefined;
+      if (item?.type !== 'task-reorder' || over?.data.current?.type !== 'task-reorder') return;
+      moveTask(item.task.id, (group) => group.findIndex((t) => t.id === over.id));
+    },
+  });
 
   // Bulk action handlers
   const handleBulkComplete = useCallback(() => {
-    if (selectedIds.size === 0) return;
-    bulkComplete.mutate(Array.from(selectedIds), {
+    if (selected.size === 0) return;
+    bulkComplete.mutate(Array.from(selected), {
       onSuccess: () => exitSelecting(),
     });
-  }, [selectedIds, bulkComplete, exitSelecting]);
+  }, [selected, bulkComplete, exitSelecting]);
 
   const handleBulkDeleteConfirm = useCallback(() => {
-    if (selectedIds.size === 0) return;
-    bulkDelete.mutate(Array.from(selectedIds), {
+    if (selected.size === 0) return;
+    bulkDelete.mutate(Array.from(selected), {
       onSuccess: () => {
         exitSelecting();
         setShowDeleteConfirm(false);
       },
     });
-  }, [selectedIds, bulkDelete, exitSelecting]);
+  }, [selected, bulkDelete, exitSelecting]);
 
   const handleSelectAll = useCallback(() => {
-    if (selectedIds.size === allTaskIds.length) {
+    if (allSelected) {
       clearSelection();
     } else {
       selectAll(allTaskIds);
     }
-  }, [selectedIds.size, allTaskIds, clearSelection, selectAll]);
+  }, [allSelected, allTaskIds, clearSelection, selectAll]);
 
   if (!isOpen) return null;
 
@@ -215,11 +201,9 @@ export function TaskPanel() {
               className="text-xs text-[var(--primary)] hover:underline"
               onClick={handleSelectAll}
             >
-              {selectedIds.size === allTaskIds.length ? 'Deselect all' : 'Select all'}
+              {allSelected ? 'Deselect all' : 'Select all'}
             </button>
-            <span className="text-xs text-[var(--muted-foreground)]">
-              {selectedIds.size} selected
-            </span>
+            <span className="text-xs text-[var(--muted-foreground)]">{selected.size} selected</span>
           </div>
           <div className="flex items-center gap-1">
             <Button
@@ -227,7 +211,7 @@ export function TaskPanel() {
               size="icon"
               className="h-7 w-7 text-[var(--color-success)]"
               onClick={handleBulkComplete}
-              disabled={selectedIds.size === 0}
+              disabled={selected.size === 0 || bulkComplete.isPending || bulkDelete.isPending}
               aria-label="Complete selected tasks"
             >
               <CheckSquare className="h-4 w-4" />
@@ -237,7 +221,7 @@ export function TaskPanel() {
               size="icon"
               className="h-7 w-7 text-[var(--color-danger)]"
               onClick={() => setShowDeleteConfirm(true)}
-              disabled={selectedIds.size === 0}
+              disabled={selected.size === 0 || bulkComplete.isPending || bulkDelete.isPending}
               aria-label="Delete selected tasks"
             >
               <Trash2 className="h-4 w-4" />
@@ -260,42 +244,39 @@ export function TaskPanel() {
       <div className="flex-1 overflow-y-auto px-1">
         {isLoading ? (
           <TaskPanelSkeleton />
+        ) : isLoadingError ? (
+          <CalendarLoadError onRetry={refetch} subject="Tasks" />
         ) : (
-          <DndContext
-            sensors={sensors}
-            collisionDetection={closestCenter}
-            onDragStart={handleDragStart}
-            onDragEnd={handleDragEnd}
-          >
+          <>
             <TaskGroup
               label="Overdue"
               tasks={grouped.overdue}
               variant="overdue"
               isSelecting={isSelecting}
-              selectedIds={selectedIds}
+              selectedIds={selected}
               onToggleSelect={toggleTaskSelect}
             />
             <TaskGroup
               label="Today"
               tasks={grouped.today}
-              sortable
+              onMove={handleMoveByKey}
               isSelecting={isSelecting}
-              selectedIds={selectedIds}
+              selectedIds={selected}
               onToggleSelect={toggleTaskSelect}
             />
             <TaskGroup
               label="Upcoming"
               tasks={grouped.upcoming}
               isSelecting={isSelecting}
-              selectedIds={selectedIds}
+              selectedIds={selected}
               onToggleSelect={toggleTaskSelect}
             />
             <TaskGroup
               label="No date"
               tasks={grouped.noDate}
-              sortable
+              onMove={handleMoveByKey}
               isSelecting={isSelecting}
-              selectedIds={selectedIds}
+              selectedIds={selected}
               onToggleSelect={toggleTaskSelect}
             />
             {showCompleted && (
@@ -305,22 +286,10 @@ export function TaskPanel() {
                 defaultExpanded={false}
                 variant="completed"
                 isSelecting={isSelecting}
-                selectedIds={selectedIds}
+                selectedIds={selected}
                 onToggleSelect={toggleTaskSelect}
               />
             )}
-
-            {/* DnD overlay for reorder */}
-            <DragOverlay dropAnimation={null}>
-              {activeTask && (
-                <div
-                  className="rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-xs font-medium shadow-[var(--shadow-md)]"
-                  style={{ opacity: 0.85, maxWidth: 250 }}
-                >
-                  {activeTask.title}
-                </div>
-              )}
-            </DragOverlay>
 
             {/* Empty state */}
             {!grouped.overdue.length &&
@@ -334,7 +303,7 @@ export function TaskPanel() {
                   </Button>
                 </div>
               )}
-          </DndContext>
+          </>
         )}
       </div>
 
@@ -343,10 +312,11 @@ export function TaskPanel() {
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
             <DialogTitle>
-              Delete {selectedIds.size} task{selectedIds.size !== 1 ? 's' : ''}?
+              Delete {selected.size} task{selected.size !== 1 ? 's' : ''}?
             </DialogTitle>
             <DialogDescription>
-              This will delete the selected tasks. This action cannot be undone.
+              This will delete the selected tasks, with every occurrence of the repeating ones. This
+              action cannot be undone.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -358,7 +328,7 @@ export function TaskPanel() {
               onClick={handleBulkDeleteConfirm}
               disabled={bulkDelete.isPending}
             >
-              Delete {selectedIds.size} task{selectedIds.size !== 1 ? 's' : ''}
+              Delete {selected.size} task{selected.size !== 1 ? 's' : ''}
             </Button>
           </DialogFooter>
         </DialogContent>

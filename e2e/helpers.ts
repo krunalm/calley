@@ -41,6 +41,7 @@ export async function signup(page: Page, user: TestUser = createTestUser()) {
   // Signup involves Argon2id hashing (~1s) + DB ops + route guard /auth/me check
   // Use generous timeout for CI where 14 tests share 1 worker and CPU is limited
   await page.waitForURL('**/calendar**', { timeout: 45_000 });
+  await appReady(page);
 }
 
 /**
@@ -52,6 +53,12 @@ export async function login(page: Page, user: TestUser) {
   await page.getByLabel(/password/i).fill(user.password);
   await page.getByRole('button', { name: /log in|sign in/i }).click();
   await page.waitForURL('**/calendar**', { timeout: 30_000 });
+  await appReady(page);
+}
+
+/** The address changes before the page behind it has loaded and listens to keys. */
+async function appReady(page: Page) {
+  await page.locator('main').waitFor({ timeout: 20_000 });
 }
 
 /**

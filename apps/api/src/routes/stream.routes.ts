@@ -35,6 +35,7 @@ stream.use('/*', authMiddleware);
  */
 stream.get('/', async (c) => {
   const userId = c.get('userId')!;
+  const session = c.get('session')!;
 
   let registered: ReturnType<typeof sseService.addConnection> = null;
 
@@ -42,7 +43,7 @@ stream.get('/', async (c) => {
     {
       start(controller) {
         // Register the connection
-        const connection = sseService.addConnection(userId, controller);
+        const connection = sseService.addConnection(userId, controller, session.id);
         registered = connection;
 
         if (!connection) {

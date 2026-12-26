@@ -12,6 +12,7 @@ import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
 import { useSignup } from '@/hooks/use-auth';
 import { ApiError } from '@/lib/api-client';
+import { browserTimezone } from '@/lib/browser-timezone';
 
 import type { SignupInput } from '@calley/shared';
 
@@ -39,7 +40,8 @@ export function SignupForm() {
 
   const onSubmit = async (data: SignupInput) => {
     try {
-      await signup.mutateAsync(data);
+      // Sets the new account's timezone; without it every time would show in UTC.
+      await signup.mutateAsync({ ...data, timezone: browserTimezone() });
       navigate({ to: '/calendar' });
     } catch (err) {
       if (err instanceof ApiError) {

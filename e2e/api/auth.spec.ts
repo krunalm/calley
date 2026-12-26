@@ -644,8 +644,15 @@ test.describe('API — OAuth account management', () => {
     }
   });
 
-  test('GitHub OAuth callback rejects a missing code', async ({ anonApi }) => {
-    const res = await anonApi.get('/auth/oauth/github/callback', { state: 'abc' });
-    expect(res.status()).toBeGreaterThanOrEqual(400);
+  // What the provider sends when the user declines. The browser is navigating, so it must
+  // end up on a page rather than on a JSON error.
+  test('GitHub OAuth callback without a code returns to the login page', async ({ anonApi }) => {
+    const res = await anonApi.ctx.get(
+      (process.env.E2E_API_URL ?? 'http://localhost:4000') +
+        '/auth/oauth/github/callback?error=access_denied&state=abc',
+      { maxRedirects: 0 },
+    );
+    expect(res.status()).toBe(302);
+    expect(res.headers()['location']).toContain('/login?error=oauth_failed');
   });
 });

@@ -9,6 +9,10 @@ vi.mock('date-fns-tz', () => ({
   toZonedTime: vi.fn((date: Date) => date),
 }));
 
+vi.mock('@/hooks/use-display-preferences', () => ({
+  useDisplayPreferences: () => ({ weekStartsOn: 0, timeFormat: '12h' }),
+}));
+
 // ─── EmptyState ─────────────────────────────────────────────────────────────
 
 import {
@@ -207,6 +211,32 @@ describe('ErrorBoundary', () => {
     expect(screen.getByText('Custom fallback')).toBeDefined();
     // Default UI should NOT be shown
     expect(screen.queryByText('This view stopped responding')).toBeNull();
+  });
+
+  it('renders nothing for an empty fallback', () => {
+    const { container } = render(
+      <ErrorBoundary fallback={null}>
+        <ThrowingComponent message="Test error" />
+      </ErrorBoundary>,
+    );
+    expect(container.innerHTML).toBe('');
+  });
+
+  it('reports the error and tries again when the reset key changes', () => {
+    const onError = vi.fn();
+    const { rerender } = render(
+      <ErrorBoundary resetKey={1} fallback={null} onError={onError}>
+        <ThrowingComponent message="Test error" />
+      </ErrorBoundary>,
+    );
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'Test error' }));
+
+    rerender(
+      <ErrorBoundary resetKey={2} fallback={null} onError={onError}>
+        <GoodComponent />
+      </ErrorBoundary>,
+    );
+    expect(screen.getByText('Everything is fine')).toBeDefined();
   });
 });
 

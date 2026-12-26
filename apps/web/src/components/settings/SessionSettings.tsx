@@ -30,10 +30,8 @@ function parseUserAgent(ua: string | null): {
   let os = 'Unknown';
   let device: 'desktop' | 'mobile' | 'tablet' = 'desktop';
 
-  // OS detection
+  // OS detection — phones first, whose user agents also name Linux or Mac OS X
   if (ua.includes('Windows')) os = 'Windows';
-  else if (ua.includes('Mac OS X') || ua.includes('Macintosh')) os = 'macOS';
-  else if (ua.includes('Linux')) os = 'Linux';
   else if (ua.includes('Android')) {
     os = 'Android';
     device = 'mobile';
@@ -43,7 +41,8 @@ function parseUserAgent(ua: string | null): {
   } else if (ua.includes('iPad')) {
     os = 'iPadOS';
     device = 'tablet';
-  }
+  } else if (ua.includes('Mac OS X') || ua.includes('Macintosh')) os = 'macOS';
+  else if (ua.includes('Linux')) os = 'Linux';
 
   // Browser detection
   if (ua.includes('Firefox/')) browser = 'Firefox';
@@ -112,7 +111,7 @@ const SessionItem = memo(function SessionItem({ session, onRevoke, isRevoking }:
 // ─── Main Component ─────────────────────────────────────────────────
 
 export const SessionSettings = memo(function SessionSettings() {
-  const { data: sessions, isLoading } = useSessions();
+  const { data: sessions, isLoading, isLoadingError } = useSessions();
   const revokeSession = useRevokeSession();
   const revokeAll = useRevokeAllOtherSessions();
   const [revokeAllOpen, setRevokeAllOpen] = useState(false);
@@ -163,8 +162,8 @@ export const SessionSettings = memo(function SessionSettings() {
       ) : sessions && sessions.length > 0 ? (
         <div className="space-y-3">
           {/* Show current session first */}
-          {sessions
-            .sort((a, b) => (a.isCurrent ? -1 : b.isCurrent ? 1 : 0))
+          {[...sessions]
+            .sort((a, b) => Number(b.isCurrent) - Number(a.isCurrent))
             .map((session) => (
               <SessionItem
                 key={session.id}
@@ -175,7 +174,9 @@ export const SessionSettings = memo(function SessionSettings() {
             ))}
         </div>
       ) : (
-        <p className="text-sm text-[var(--muted-foreground)]">No active sessions</p>
+        <p className="text-sm text-[var(--muted-foreground)]">
+          {isLoadingError ? 'Your sessions could not be loaded.' : 'No active sessions'}
+        </p>
       )}
 
       {/* Revoke All Confirmation */}

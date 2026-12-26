@@ -1,10 +1,11 @@
-import { useQuery } from '@tanstack/react-query';
-import { endOfDay, format, isAfter, isBefore, parseISO, startOfDay } from 'date-fns';
-import { toZonedTime } from 'date-fns-tz';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import { differenceInCalendarDays, parseISO } from 'date-fns';
 import { useMemo } from 'react';
 
+import { useToday } from '@/hooks/use-today';
 import { useUserTimezone } from '@/hooks/use-user-timezone';
 import { apiClient } from '@/lib/api-client';
+import { dateKey, toCalendarDate } from '@/lib/calendar-dates';
 import { queryKeys } from '@/lib/query-keys';
 import { useCalendarStore } from '@/stores/calendar-store';
 
@@ -25,6 +26,7 @@ export function useTasks(filters: TaskFilter = {}) {
     queryKey: queryKeys.tasks.list(filters),
     queryFn: () => apiClient.get<Task[]>(`/tasks${qs ? `?${qs}` : ''}`),
     staleTime: 5 * 60 * 1000,
+    placeholderData: keepPreviousData,
   });
 }
 
@@ -51,6 +53,7 @@ export interface GroupedTasks {
 export function useGroupedTasks(filters: TaskFilter = {}) {
   const query = useTasks(filters);
   const userTimezone = useUserTimezone();
+  const today = useToday();
   const hiddenCategoryIds = useCalendarStore((s) => s.hiddenCategoryIds);
 
   const grouped = useMemo<GroupedTasks>(() => {
@@ -63,10 +66,6 @@ export function useGroupedTasks(filters: TaskFilter = {}) {
     };
 
     if (!query.data) return result;
-
-    const now = toZonedTime(new Date(), userTimezone);
-    const todayStart = startOfDay(now);
-    const todayEnd = endOfDay(now);
 
     for (const task of query.data) {
       // Filter out tasks from hidden categories
@@ -83,15 +82,10 @@ export function useGroupedTasks(filters: TaskFilter = {}) {
         continue;
       }
 
-      const zonedDue = toZonedTime(parseISO(task.dueAt), userTimezone);
-
-      if (isBefore(zonedDue, todayStart)) {
-        result.overdue.push(task);
-      } else if (!isBefore(zonedDue, todayStart) && !isAfter(zonedDue, todayEnd)) {
-        result.today.push(task);
-      } else {
-        result.upcoming.push(task);
-      }
+      const daysAway = differenceInCalendarDays(toCalendarDate(task.dueAt, userTimezone), today);
+      if (daysAway < 0) result.overdue.push(task);
+      else if (daysAway === 0) result.today.push(task);
+      else result.upcoming.push(task);
     }
 
     // Sort overdue: oldest first
@@ -113,7 +107,7 @@ export function useGroupedTasks(filters: TaskFilter = {}) {
     });
 
     return result;
-  }, [query.data, userTimezone, hiddenCategoryIds]);
+  }, [query.data, userTimezone, today, hiddenCategoryIds]);
 
   return { ...query, grouped };
 }
@@ -135,11 +129,10 @@ export function useTasksByDate(filters: TaskFilter = {}) {
       // Filter out tasks from hidden categories
       if (hiddenCategoryIds.has(task.categoryId)) continue;
       if (!task.dueAt) continue;
-      const zonedDate = toZonedTime(parseISO(task.dueAt), userTimezone);
-      const dateKey = format(zonedDate, 'yyyy-MM-dd');
-      const existing = map.get(dateKey) ?? [];
+      const key = dateKey(toCalendarDate(task.dueAt, userTimezone));
+      const existing = map.get(key) ?? [];
       existing.push(task);
-      map.set(dateKey, existing);
+      map.set(key, existing);
     }
 
     return map;

@@ -97,6 +97,16 @@ export class PushSubscriptionService {
     }
     const row = await db.transaction(async (tx) => {
       await tx.execute(sql`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`);
+      // The endpoint identifies a browser, not a person. Whoever subscribed it last is
+      // the one using it; an earlier account must stop receiving notifications there.
+      await tx
+        .delete(userPushSubscriptions)
+        .where(
+          and(
+            eq(userPushSubscriptions.endpoint, data.endpoint),
+            ne(userPushSubscriptions.userId, userId),
+          ),
+        );
       const keys = { p256dh: data.p256dh, auth: data.auth, userAgent: data.userAgent ?? null };
       const [registered] = await tx
         .insert(userPushSubscriptions)

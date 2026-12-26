@@ -7,7 +7,6 @@ import { logger } from './logger';
 const REQUIRED_VARS = [
   'DATABASE_URL',
   'REDIS_URL',
-  'SESSION_SECRET',
   'CORS_ORIGIN',
   'COOKIE_DOMAIN',
   'FRONTEND_URL',
@@ -50,16 +49,6 @@ export function validateEnv(): boolean {
   for (const key of RECOMMENDED_VARS) {
     if (!process.env[key]) {
       warnings.push(key);
-    }
-  }
-
-  // Validate SESSION_SECRET strength
-  const sessionSecret = process.env.SESSION_SECRET;
-  if (sessionSecret && sessionSecret.length < 32) {
-    if (isProduction) {
-      missing.push('SESSION_SECRET (must be >= 32 characters)');
-    } else {
-      warnings.push('SESSION_SECRET is shorter than 32 characters');
     }
   }
 

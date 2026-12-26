@@ -43,12 +43,14 @@ export function rateLimit(
     const windowMs = windowSeconds * 1000;
     const windowStart = now - windowMs;
 
+    const member = `${now}:${Math.random()}`;
+
     let count: number;
 
     try {
       const multi = redis.multi();
       multi.zremrangebyscore(key, 0, windowStart);
-      multi.zadd(key, now, `${now}:${Math.random()}`);
+      multi.zadd(key, now, member);
       multi.zcard(key);
       multi.expire(key, windowSeconds);
 
@@ -80,6 +82,10 @@ export function rateLimit(
     c.header('X-RateLimit-Remaining', String(Math.max(0, limit - count)));
 
     if (count > limit) {
+      // Rejected requests must not count: a client that keeps retrying would never get
+      // back in, and the set would grow with every attempt.
+      redis.zrem(key, member).catch(() => {});
+
       const retryAfter = Math.ceil(windowSeconds);
       c.header('Retry-After', String(retryAfter));
       c.header('X-RateLimit-Remaining', '0');

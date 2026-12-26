@@ -1,15 +1,16 @@
-import { addHours, endOfDay, format } from 'date-fns';
-import { fromZonedTime } from 'date-fns-tz';
+import { addHours, endOfDay, format, startOfDay } from 'date-fns';
 import { CalendarDays, CheckSquare } from 'lucide-react';
-import { useCallback, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/Popover';
-import { useCategories } from '@/hooks/use-categories';
+import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from '@/components/ui/Popover';
+import { useCategoryList } from '@/hooks/use-categories';
+import { useDisplayPreferences } from '@/hooks/use-display-preferences';
 import { useCreateEvent } from '@/hooks/use-event-mutations';
 import { useCreateTask } from '@/hooks/use-task-mutations';
 import { useUserTimezone } from '@/hooks/use-user-timezone';
+import { timePattern, toInstant } from '@/lib/calendar-dates';
 import { cn } from '@/lib/utils';
 import { useUIStore } from '@/stores/ui-store';
 
@@ -20,6 +21,9 @@ interface QuickCreatePopoverProps {
   defaultDate: Date;
   /** Optional time (for week/day view slot clicks) */
   defaultTime?: Date;
+  /** What to open next to, when that is not the trigger itself */
+  anchor?: React.ReactNode;
+  /** The button that opens it */
   children: React.ReactNode;
 }
 
@@ -30,10 +34,12 @@ export function QuickCreatePopover({
   onOpenChange,
   defaultDate,
   defaultTime,
+  anchor,
   children,
 }: QuickCreatePopoverProps) {
   return (
     <Popover open={open} onOpenChange={onOpenChange}>
+      {anchor && <PopoverAnchor asChild>{anchor}</PopoverAnchor>}
       <PopoverTrigger asChild>{children}</PopoverTrigger>
       {open && (
         <QuickCreatePopoverContent
@@ -54,97 +60,72 @@ function QuickCreatePopoverContent({
   onOpenChange,
   defaultDate,
   defaultTime,
-}: Omit<QuickCreatePopoverProps, 'open' | 'children'>) {
-  const userTimezone = useUserTimezone();
-  const { openEventDrawer, openTaskDrawer } = useUIStore();
-  const createEvent = useCreateEvent();
-  const createTask = useCreateTask();
-  const { data: categories = [] } = useCategories();
+}: Omit<QuickCreatePopoverProps, 'open' | 'anchor' | 'children'>) {
+  const timezone = useUserTimezone();
+  const { timeFormat } = useDisplayPreferences();
+  const openEventDrawer = useUIStore((s) => s.openEventDrawer);
+  const openTaskDrawer = useUIStore((s) => s.openTaskDrawer);
+  const { mutate: createEvent } = useCreateEvent();
+  const { mutate: createTask } = useCreateTask();
+  const categories = useCategoryList();
 
   const [title, setTitle] = useState('');
   const [itemType, setItemType] = useState<ItemType>('event');
   const titleRef = useRef<HTMLInputElement>(null);
 
-  // Get default category
   const defaultCategory = categories.find((c) => c.isDefault) ?? categories[0];
 
-  // Compute start and end times
-  const startTime = defaultTime ?? defaultDate;
-  const endTime = defaultTime ? addHours(defaultTime, 1) : addHours(defaultDate, 1);
+  // From a time slot, an event lasts an hour and a task is due at that time. From a day,
+  // an event covers all of it, midnight to end of day as the event form stores it, and a
+  // task is due at its end.
+  const start = defaultTime ?? startOfDay(defaultDate);
+  const end = defaultTime ? addHours(defaultTime, 1) : endOfDay(defaultDate);
+  const due = defaultTime ?? end;
 
-  const timeLabel = defaultTime
-    ? `${format(startTime, 'h:mm a')} – ${format(endTime, 'h:mm a')}`
+  const pattern = timePattern(timeFormat);
+  const eventLabel = defaultTime
+    ? `${format(start, pattern)} – ${format(end, pattern)}`
     : 'All day';
+  const timeLabel = itemType === 'event' ? eventLabel : `Due ${format(due, pattern)}`;
 
-  const handleSubmit = useCallback(() => {
+  const handleSubmit = () => {
     const trimmed = title.trim();
     if (!trimmed || !defaultCategory) return;
 
     if (itemType === 'event') {
-      const isAllDay = !defaultTime;
-      // An all-day quick-create spans the whole selected day, matching the
-      // EventDrawer's storage convention — it used to end one hour after
-      // midnight, a one-hour "all-day" event.
-      const eventStartZoned = isAllDay ? defaultDate : defaultTime!;
-      const eventEndZoned = isAllDay ? endOfDay(defaultDate) : addHours(defaultTime!, 1);
-      const startAt = fromZonedTime(eventStartZoned, userTimezone).toISOString();
-      const endAt = fromZonedTime(eventEndZoned, userTimezone).toISOString();
-
-      createEvent.mutate({
+      createEvent({
         title: trimmed,
-        startAt,
-        endAt,
-        isAllDay,
+        startAt: toInstant(start, timezone),
+        endAt: toInstant(end, timezone),
+        isAllDay: !defaultTime,
         categoryId: defaultCategory.id,
         visibility: 'private',
       });
     } else {
-      // The Task branch used to fall straight through and close the popover —
-      // the title the user typed was silently discarded. A quick-created task
-      // is due on the selected day: at the tapped time when the popover came
-      // from a time slot, otherwise end of that day.
-      const dueZoned = defaultTime ?? endOfDay(defaultDate);
-      const dueAt = fromZonedTime(dueZoned, userTimezone).toISOString();
-
-      createTask.mutate({
+      createTask({
         title: trimmed,
-        dueAt,
+        dueAt: toInstant(due, timezone),
         priority: 'none',
         categoryId: defaultCategory.id,
       });
     }
 
     onOpenChange(false);
-  }, [
-    title,
-    itemType,
-    defaultTime,
-    defaultDate,
-    userTimezone,
-    defaultCategory,
-    createEvent,
-    createTask,
-    onOpenChange,
-  ]);
+  };
 
-  const handleKeyDown = useCallback(
-    (e: React.KeyboardEvent) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        handleSubmit();
-      }
-    },
-    [handleSubmit],
-  );
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    // An Enter that only confirms an input method's suggestion is not a submit
+    if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+    e.preventDefault();
+    handleSubmit();
+  };
 
-  const handleMoreOptions = useCallback(() => {
+  const handleMoreOptions = () => {
     onOpenChange(false);
-    if (itemType === 'event') {
-      openEventDrawer({ defaultDate, defaultTime });
-    } else {
-      openTaskDrawer({ defaultDate });
-    }
-  }, [itemType, defaultDate, defaultTime, onOpenChange, openEventDrawer, openTaskDrawer]);
+    const defaults = { defaultDate, defaultTime, defaultTitle: title.trim() };
+    if (itemType === 'event') openEventDrawer({ ...defaults, defaultAllDay: !defaultTime });
+    else openTaskDrawer(defaults);
+  };
 
   return (
     <PopoverContent
@@ -163,6 +144,7 @@ function QuickCreatePopoverContent({
         onChange={(e) => setTitle(e.target.value)}
         onKeyDown={handleKeyDown}
         placeholder={itemType === 'event' ? 'Event title' : 'Task title'}
+        aria-label={itemType === 'event' ? 'New event' : 'New task'}
         className="mb-2 text-sm"
         maxLength={200}
       />
@@ -178,6 +160,7 @@ function QuickCreatePopoverContent({
               : 'bg-[var(--muted)] text-[var(--muted-foreground)] hover:bg-[var(--accent-ui)]',
           )}
           onClick={() => setItemType('event')}
+          aria-pressed={itemType === 'event'}
         >
           <CalendarDays className="h-3.5 w-3.5" />
           Event
@@ -191,6 +174,7 @@ function QuickCreatePopoverContent({
               : 'bg-[var(--muted)] text-[var(--muted-foreground)] hover:bg-[var(--accent-ui)]',
           )}
           onClick={() => setItemType('task')}
+          aria-pressed={itemType === 'task'}
         >
           <CheckSquare className="h-3.5 w-3.5" />
           Task
@@ -213,7 +197,7 @@ function QuickCreatePopoverContent({
         >
           More options
         </button>
-        <Button size="sm" onClick={handleSubmit} disabled={!title.trim()}>
+        <Button size="sm" onClick={handleSubmit} disabled={!title.trim() || !defaultCategory}>
           Save
         </Button>
       </div>

@@ -1,17 +1,22 @@
 import { create } from 'zustand';
 
-interface EventDrawerState {
+export interface EventDrawerState {
   open: boolean;
   eventId: string | null;
   defaultDate?: Date;
   defaultTime?: Date;
+  /** What was already entered before "More options" was chosen. */
+  defaultTitle?: string;
+  defaultAllDay?: boolean;
   instanceDate?: string;
 }
 
-interface TaskDrawerState {
+export interface TaskDrawerState {
   open: boolean;
   taskId: string | null;
   defaultDate?: Date;
+  defaultTime?: Date;
+  defaultTitle?: string;
   /**
    * The occurrence a recurring-instance edit targets. Expanded instances carry
    * it; without it the drawer would PATCH the parent with scope=instance and no
@@ -30,7 +35,6 @@ interface UIStore {
   openTaskDrawer: (opts?: Partial<TaskDrawerState>) => void;
   closeTaskDrawer: () => void;
   toggleSearch: () => void;
-  closeAll: () => void;
 }
 
 const defaultEventDrawer: EventDrawerState = {
@@ -63,11 +67,4 @@ export const useUIStore = create<UIStore>((set) => ({
   closeTaskDrawer: () => set({ taskDrawer: defaultTaskDrawer }),
 
   toggleSearch: () => set((s) => ({ searchOpen: !s.searchOpen })),
-
-  closeAll: () =>
-    set({
-      eventDrawer: defaultEventDrawer,
-      taskDrawer: defaultTaskDrawer,
-      searchOpen: false,
-    }),
 }));

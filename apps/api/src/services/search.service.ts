@@ -5,15 +5,23 @@ import { logger } from '../lib/logger';
 
 import type { Event, SearchResults, Task } from '@calley/shared';
 
-function toISOOrNull(val: unknown): string | null {
-  if (val === null || val === undefined) return null;
-  if (val instanceof Date) return val.toISOString();
-  return String(val);
+/**
+ * Timestamps from a raw query arrive as PostgreSQL text (`2026-04-01 10:00:00+00`),
+ * which is not ISO 8601 and which Safari refuses to parse.
+ */
+function toISO(val: unknown): string {
+  return new Date(val as string | Date).toISOString();
 }
 
+function toISOOrNull(val: unknown): string | null {
+  return val === null || val === undefined ? null : toISO(val);
+}
+
+/** Also handles the array literal form, `{"2026-04-01 10:00:00+00",…}`. */
 function toDateArray(val: unknown): string[] {
-  if (!Array.isArray(val)) return [];
-  return val.map((d) => (d instanceof Date ? d.toISOString() : String(d)));
+  if (Array.isArray(val)) return val.map(toISO);
+  if (typeof val !== 'string') return [];
+  return val.replace(/[{}"]/g, '').split(',').filter(Boolean).map(toISO);
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -25,17 +33,18 @@ function rowToEvent(row: any): Event {
     title: row.title,
     description: row.description ?? null,
     location: row.location ?? null,
-    startAt: row.startAt instanceof Date ? row.startAt.toISOString() : String(row.startAt),
-    endAt: row.endAt instanceof Date ? row.endAt.toISOString() : String(row.endAt),
+    startAt: toISO(row.startAt),
+    endAt: toISO(row.endAt),
     isAllDay: Boolean(row.isAllDay),
     color: row.color ?? null,
     visibility: row.visibility as 'public' | 'private',
     rrule: row.rrule ?? null,
+    timezone: row.timezone ?? null,
     exDates: toDateArray(row.exDates),
     recurringEventId: row.recurringEventId ?? null,
     originalDate: toISOOrNull(row.originalDate),
-    createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
-    updatedAt: row.updatedAt instanceof Date ? row.updatedAt.toISOString() : String(row.updatedAt),
+    createdAt: toISO(row.createdAt),
+    updatedAt: toISO(row.updatedAt),
     deletedAt: null,
   };
 }
@@ -53,12 +62,13 @@ function rowToTask(row: any): Task {
     status: row.status as Task['status'],
     completedAt: toISOOrNull(row.completedAt),
     rrule: row.rrule ?? null,
+    timezone: row.timezone ?? null,
     exDates: toDateArray(row.exDates),
     recurringTaskId: row.recurringTaskId ?? null,
     originalDate: toISOOrNull(row.originalDate),
     sortOrder: Number(row.sortOrder) || 0,
-    createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
-    updatedAt: row.updatedAt instanceof Date ? row.updatedAt.toISOString() : String(row.updatedAt),
+    createdAt: toISO(row.createdAt),
+    updatedAt: toISO(row.updatedAt),
     deletedAt: null,
   };
 }
@@ -134,7 +144,7 @@ export class SearchService {
           id, user_id AS "userId", category_id AS "categoryId",
           title, description, location,
           start_at AS "startAt", end_at AS "endAt", is_all_day AS "isAllDay",
-          color, visibility, rrule, ex_dates AS "exDates",
+          color, visibility, rrule, timezone, ex_dates AS "exDates",
           recurring_event_id AS "recurringEventId",
           original_date AS "originalDate",
           created_at AS "createdAt", updated_at AS "updatedAt",
@@ -165,7 +175,7 @@ export class SearchService {
           id, user_id AS "userId", category_id AS "categoryId",
           title, description,
           due_at AS "dueAt", priority, status, completed_at AS "completedAt",
-          rrule, ex_dates AS "exDates",
+          rrule, timezone, ex_dates AS "exDates",
           recurring_task_id AS "recurringTaskId",
           original_date AS "originalDate",
           sort_order AS "sortOrder",

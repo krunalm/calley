@@ -7,8 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Findings, evidence and status of each item: `AUDIT-ROADMAP-2026-12-26.md`.
+
+### Added
+
+- **Task scheduling by drag**: tasks can be dragged from the panel onto a day or time, and reordered with the arrow keys.
+- **Reminders on existing items**: the event and task forms show, change and remove the reminder.
+- **Deleting an account without a password**: accounts that sign in with Google or GitHub confirm with their email address.
+- **Reminder links** open the day they are about.
+- **Self-hosting**: a one-shot `migrate` service creates and updates the database schema.
+
+### Changed
+
+- **Recurring items keep their local time.** A series remembers the timezone it was made in, so a 9 AM meeting stays at 9 AM when the clocks change. Migration `0003` fills this in for existing series from their owner's profile.
+- **Recurring tasks are completed one occurrence at a time** and show once, as their current occurrence, in the task panel.
+- **Recurrence rules are limited** to daily or slower with bounded values; anything else is refused with `INVALID_RRULE`.
+- Sessions end 90 days after login however active they are.
+- The entry bundle is 157 kB gzip instead of 302 kB.
+- `SESSION_SECRET` is no longer needed.
+
+### Security
+
+- One recurring event could block the whole API; expansion is now bounded for any rule, stored ones included.
+- Line breaks in a recurrence rule could inject properties into exported `.ics` files.
+- Live-update streams end with the session that opened them.
+- A browser's push subscription belongs to one account at a time and ends at sign-out.
+- Password checks on signed-in endpoints are rate limited, reset links end with a password change, and "forgot password" no longer reveals accounts by its timing.
+- Content-Security-Policy on the web app; production deploys wait for CI.
+
 ### Fixed
 
+- **Editing one occurrence** no longer moves it to the first day of the series, undoes earlier edits, brings back deleted occurrences, or loses simultaneous changes.
+- **Reminders of recurring items** fire for every occurrence, and survive splitting a series.
+- **Profile timezone, week start and time format** apply everywhere, whatever the browser is set to.
+- **Dragging** keeps the length of all-day events and of events past midnight.
+- **Descriptions** keep characters such as `<` and `&`.
+- **Search** shows matches in descriptions and locations.
+- **Outages** no longer look like being signed out, and the API starts without Redis.
+- **ICS export** carries the timezone, exclusions and edited occurrences.
 - **Login errors**: a wrong password now shows "Invalid email or password" on the form instead of "Your session has expired" followed by a page reload. The global 401 handler no longer intercepts responses from credential-check endpoints.
 - **Change password**: a wrong current password now shows an inline field error instead of signing the user out.
 - **Task descriptions** are sanitized with DOMPurify on create and update, matching event descriptions.

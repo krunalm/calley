@@ -1,35 +1,36 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { format, parseISO } from 'date-fns';
-import { fromZonedTime, toZonedTime } from 'date-fns-tz';
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
-import { Controller, useForm } from 'react-hook-form';
+import { useEffect, useState } from 'react';
+import { Controller, useForm, useWatch } from 'react-hook-form';
+import { toast } from 'sonner';
 import { z } from 'zod';
 
-const LazyRecurrenceBuilderModal = lazy(() =>
-  import('@/components/events/RecurrenceBuilder').then((m) => ({
-    default: m.RecurrenceBuilderModal,
-  })),
-);
 import { RecurrenceScopeDialog } from '@/components/calendar/RecurrenceScopeDialog';
-import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
+import { CategoryField } from '@/components/forms/CategoryField';
+import { fieldProps, FormField } from '@/components/forms/FormField';
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
-import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from '@/components/ui/sheet';
+  ItemFormFooter,
+  ItemFormStatus,
+  ItemSheet,
+  textareaClass,
+} from '@/components/forms/ItemSheet';
+import { RecurrenceField } from '@/components/forms/RecurrenceField';
+import { NO_REMINDER, ReminderField, reminderMinutes } from '@/components/forms/ReminderField';
+import { SelectField } from '@/components/forms/SelectField';
+import { Input } from '@/components/ui/input';
 import { useCategories } from '@/hooks/use-categories';
+import { useLastOpened, useTaskToEdit } from '@/hooks/use-item-form';
+import { useReplaceReminder } from '@/hooks/use-reminders';
 import { useCreateTask, useDeleteTask, useUpdateTask } from '@/hooks/use-task-mutations';
-import { useTask } from '@/hooks/use-tasks';
 import { useUserTimezone } from '@/hooks/use-user-timezone';
-import { useNotificationPreferences } from '@/stores/notification-preferences';
+import { toCalendarDate, toInstant } from '@/lib/calendar-dates';
+import { descriptionToText, textToDescription } from '@/lib/description';
+import { isSeries } from '@/lib/occurrence';
+import { useReminderDefaults } from '@/stores/notification-preferences';
 import { useUIStore } from '@/stores/ui-store';
 
-import type { EditScope } from '@calley/shared';
+import type { TaskDrawerState } from '@/stores/ui-store';
+import type { CalendarCategory, EditScope, Reminder, Task, UpdateTaskInput } from '@calley/shared';
 
 // ─── Form Schema ────────────────────────────────────────────────────
 
@@ -39,43 +40,17 @@ const taskFormSchema = z.object({
     .trim()
     .min(1, 'Title is required')
     .max(200, 'Title must be at most 200 characters'),
-  description: z.string().max(2000, 'Description must be at most 2000 characters').optional(),
-  dueDate: z.string().optional(),
-  dueTime: z.string().optional(),
+  description: z.string().max(5000, 'Description must be at most 5000 characters'),
+  dueDate: z.string(),
+  dueTime: z.string(),
   priority: z.enum(['none', 'low', 'medium', 'high']),
   status: z.enum(['todo', 'in_progress', 'done']),
   categoryId: z.string().min(1, 'Category is required'),
-  rrule: z.string().optional(),
-  reminderMinutes: z.string().optional(),
+  rrule: z.string(),
+  reminder: z.string(),
 });
 
 type TaskFormValues = z.infer<typeof taskFormSchema>;
-
-// ─── Recurrence Presets ─────────────────────────────────────────────
-
-const RECURRENCE_PRESETS = [
-  { value: '', label: 'Does not repeat' },
-  { value: 'FREQ=DAILY', label: 'Daily' },
-  { value: 'FREQ=WEEKLY', label: 'Weekly' },
-  { value: 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR', label: 'Weekdays' },
-  { value: 'FREQ=MONTHLY', label: 'Monthly' },
-  { value: 'FREQ=YEARLY', label: 'Yearly' },
-  { value: '_custom', label: 'Custom...' },
-];
-
-// ─── Reminder Presets ───────────────────────────────────────────────
-
-const REMINDER_PRESETS = [
-  { value: 'none', label: 'No reminder' },
-  { value: '0', label: 'At due time' },
-  { value: '5', label: '5 minutes before' },
-  { value: '15', label: '15 minutes before' },
-  { value: '30', label: '30 minutes before' },
-  { value: '60', label: '1 hour before' },
-  { value: '1440', label: '1 day before' },
-];
-
-// ─── Priority Options ──────────────────────────────────────────────
 
 const PRIORITY_OPTIONS = [
   { value: 'none', label: 'None' },
@@ -84,508 +59,418 @@ const PRIORITY_OPTIONS = [
   { value: 'high', label: 'High' },
 ];
 
-// ─── Status Options ────────────────────────────────────────────────
-
 const STATUS_OPTIONS = [
   { value: 'todo', label: 'To do' },
   { value: 'in_progress', label: 'In Progress' },
   { value: 'done', label: 'Done' },
 ];
 
-// ─── Component ──────────────────────────────────────────────────────
+/** Due time of a task given only a date. */
+const END_OF_DAY = '23:59';
+
+// ─── Form Values ────────────────────────────────────────────────────
+
+/** A task being edited, together with the due date of the occurrence that was opened. */
+interface TaskOccurrence {
+  task: Task;
+  dueAt: string | null;
+}
+
+function valuesOf(
+  { task, dueAt }: TaskOccurrence,
+  reminder: Reminder | null,
+  timezone: string,
+): TaskFormValues {
+  const due = dueAt ? toCalendarDate(dueAt, timezone) : null;
+  return {
+    title: task.title,
+    description: descriptionToText(task.description),
+    dueDate: due ? format(due, 'yyyy-MM-dd') : '',
+    dueTime: due ? format(due, 'HH:mm') : '',
+    priority: task.priority,
+    status: task.status,
+    categoryId: task.categoryId,
+    rrule: task.rrule ?? '',
+    reminder: reminder ? String(reminder.minutesBefore) : NO_REMINDER,
+  };
+}
+
+function valuesForNew(
+  drawer: TaskDrawerState,
+  categories: CalendarCategory[],
+  reminder: string,
+): TaskFormValues {
+  const { defaultDate, defaultTime } = drawer;
+  const category = categories.find((c) => c.isDefault) ?? categories[0];
+  return {
+    title: drawer.defaultTitle ?? '',
+    description: '',
+    dueDate: defaultDate ? format(defaultDate, 'yyyy-MM-dd') : '',
+    dueTime: defaultTime ? format(defaultTime, 'HH:mm') : '',
+    priority: 'none',
+    status: 'todo',
+    categoryId: category?.id ?? '',
+    rrule: '',
+    reminder,
+  };
+}
+
+function toDueAt(values: TaskFormValues, timezone: string): string | null {
+  if (!values.dueDate) return null;
+  return toInstant(parseISO(`${values.dueDate}T${values.dueTime || END_OF_DAY}`), timezone);
+}
+
+/** Repeating and reminding both count from the due date, so they need one. */
+function withoutOrphans(values: TaskFormValues): TaskFormValues {
+  return values.dueDate ? values : { ...values, dueTime: '', rrule: '', reminder: NO_REMINDER };
+}
+
+/**
+ * Only what was changed. Anything sent applies to every occurrence in scope and
+ * overwrites edits made elsewhere since, so untouched fields have to stay out of it.
+ */
+function changedFields(
+  values: TaskFormValues,
+  initial: TaskFormValues,
+  timezone: string,
+): UpdateTaskInput {
+  const changed = (field: keyof TaskFormValues) => values[field] !== initial[field];
+  return {
+    ...(changed('title') && { title: values.title }),
+    ...(changed('description') && {
+      description: textToDescription(values.description) || null,
+    }),
+    ...((changed('dueDate') || changed('dueTime')) && { dueAt: toDueAt(values, timezone) }),
+    ...(changed('priority') && { priority: values.priority }),
+    ...(changed('status') && { status: values.status }),
+    ...(changed('categoryId') && { categoryId: values.categoryId }),
+    ...(changed('rrule') && { rrule: values.rrule || null }),
+  };
+}
+
+// ─── Drawer ─────────────────────────────────────────────────────────
 
 export function TaskDrawer() {
-  const {
-    taskDrawer: { open, taskId, defaultDate, instanceDate },
-    closeTaskDrawer,
-  } = useUIStore();
+  const taskDrawer = useUIStore((s) => s.taskDrawer);
+  const closeTaskDrawer = useUIStore((s) => s.closeTaskDrawer);
+  const drawer = useLastOpened(taskDrawer);
+  const { taskId, instanceDate } = drawer;
 
-  const userTimezone = useUserTimezone();
-  const { data: categories = [] } = useCategories();
+  return (
+    <ItemSheet
+      open={taskDrawer.open}
+      onClose={closeTaskDrawer}
+      title={taskId ? 'Edit Task' : 'New Task'}
+      initialFocusId="task-title"
+    >
+      {taskId ? (
+        <EditTask
+          key={`${taskId}:${instanceDate}`}
+          taskId={taskId}
+          instanceDate={instanceDate}
+          onClose={closeTaskDrawer}
+        />
+      ) : (
+        <NewTask drawer={drawer} onClose={closeTaskDrawer} />
+      )}
+    </ItemSheet>
+  );
+}
+
+function NewTask({ drawer, onClose }: { drawer: TaskDrawerState; onClose: () => void }) {
+  const reminder = useReminderDefaults();
+  const { data: categories, error, refetch } = useCategories();
+
+  if (!categories) return <ItemFormStatus error={error} onRetry={refetch} item="task" />;
+  return (
+    <TaskForm
+      defaultValues={valuesForNew(drawer, categories, reminder.minutes)}
+      onClose={onClose}
+    />
+  );
+}
+
+interface EditTaskProps {
+  taskId: string;
+  instanceDate?: string;
+  onClose: () => void;
+}
+
+function EditTask({ taskId, instanceDate, onClose }: EditTaskProps) {
+  const timezone = useUserTimezone();
+  const { data, error, refetch } = useTaskToEdit(taskId);
+
+  if (!data) return <ItemFormStatus error={error} onRetry={refetch} item="task" />;
+  const { task, reminder } = data;
+  // A series is stored once, with the due date of its first occurrence
+  const occurrence = { task, dueAt: (isSeries(task) && instanceDate) || task.dueAt };
+  return (
+    <TaskForm
+      occurrence={occurrence}
+      defaultValues={valuesOf(occurrence, reminder, timezone)}
+      onClose={onClose}
+    />
+  );
+}
+
+// ─── Form ───────────────────────────────────────────────────────────
+
+interface TaskFormProps {
+  /** What is being edited; nothing when creating a task. */
+  occurrence?: TaskOccurrence;
+  /** Read once: later changes must not reset what the user is typing. */
+  defaultValues: TaskFormValues;
+  onClose: () => void;
+}
+
+function TaskForm({ occurrence: loaded, defaultValues, onClose }: TaskFormProps) {
+  const timezone = useUserTimezone();
+  const { method: reminderMethod } = useReminderDefaults();
   const createTask = useCreateTask();
   const updateTask = useUpdateTask();
   const deleteTask = useDeleteTask();
+  const replaceReminder = useReplaceReminder();
 
-  // The notification settings are the source of defaults for new reminders:
-  // they used to be written but never read, so every reminder was created as
-  // 'push' regardless of the configured method.
-  const { defaultReminderMinutes, defaultReminderMethod, emailNotifications } =
-    useNotificationPreferences();
-
-  const reminderMethod: 'push' | 'email' | 'both' = useMemo(() => {
-    if (!emailNotifications) return 'push';
-    if (defaultReminderMethod === 'email' || defaultReminderMethod === 'both') {
-      return defaultReminderMethod;
-    }
-    return 'push';
-  }, [defaultReminderMethod, emailNotifications]);
-
-  // Fetch existing task data for edit mode
-  const isEditMode = !!taskId;
-  const { data: existingTask } = useTask(isEditMode && open ? taskId : null);
-
-  const isRecurring = isEditMode && !!(existingTask?.rrule || existingTask?.recurringTaskId);
-
-  // Scope dialog state for recurring tasks
-  const [scopeDialog, setScopeDialog] = useState<{
-    open: boolean;
-    action: 'edit' | 'delete';
-    pendingData?: TaskFormValues;
-  }>({ open: false, action: 'edit' });
-
-  // Recurrence builder modal state
-  const [recurrenceBuilderOpen, setRecurrenceBuilderOpen] = useState(false);
-
-  // Compute default values
-  const getDefaults = useCallback((): TaskFormValues => {
-    if (isEditMode && existingTask) {
-      let dueDate = '';
-      let dueTime = '';
-      // When editing a recurring instance, the form's due date must be the
-      // occurrence's own date — the parent row's dueAt is the series' first
-      // due date, so "editing" an instance used to silently reschedule it.
-      const dueSource = instanceDate ?? existingTask.dueAt;
-      if (dueSource) {
-        const zonedDue = toZonedTime(parseISO(dueSource), userTimezone);
-        dueDate = format(zonedDue, 'yyyy-MM-dd');
-        dueTime = format(zonedDue, 'HH:mm');
-      }
-
-      return {
-        title: existingTask.title,
-        description: existingTask.description ?? '',
-        dueDate,
-        dueTime,
-        priority: existingTask.priority as TaskFormValues['priority'],
-        status: existingTask.status as TaskFormValues['status'],
-        categoryId: existingTask.categoryId,
-        rrule: existingTask.rrule ?? '',
-        reminderMinutes: 'none',
-      };
-    }
-
-    // Create mode defaults — the reminder preset comes from the user's
-    // notification settings instead of always starting at "No reminder".
-    const defaultCategory = categories.find((c) => c.isDefault);
-    let dueDate = '';
-    if (defaultDate) {
-      dueDate = format(defaultDate, 'yyyy-MM-dd');
-    }
-
-    return {
-      title: '',
-      description: '',
-      dueDate,
-      dueTime: '',
-      priority: 'none',
-      status: 'todo',
-      categoryId: defaultCategory?.id ?? categories[0]?.id ?? '',
-      rrule: '',
-      reminderMinutes: defaultReminderMinutes,
-    };
-  }, [
-    isEditMode,
-    existingTask,
-    defaultDate,
-    categories,
-    userTimezone,
-    instanceDate,
-    defaultReminderMinutes,
-  ]);
+  const [occurrence] = useState(loaded);
+  const [initial] = useState(defaultValues);
+  const isRecurring = !!occurrence && isSeries(occurrence.task);
+  const [scopeDialog, setScopeDialog] = useState<
+    { action: 'edit'; values: TaskFormValues } | { action: 'delete' } | null
+  >(null);
 
   const {
     register,
     handleSubmit,
     control,
-    watch,
-    reset,
-    setValue,
     setFocus,
-    formState: { errors, isSubmitting },
-  } = useForm<TaskFormValues>({
-    resolver: zodResolver(taskFormSchema),
-    defaultValues: getDefaults(),
-  });
+    formState: { errors },
+  } = useForm<TaskFormValues>({ resolver: zodResolver(taskFormSchema), defaultValues: initial });
+  const dueDate = useWatch({ control, name: 'dueDate' });
 
-  // Reset form when switching between create/edit or task data loads
-  useEffect(() => {
-    if (open) {
-      reset(getDefaults());
-    }
-  }, [open, existingTask, reset, getDefaults]);
+  useEffect(() => setFocus('title'), [setFocus]);
 
-  const watchedDueDate = watch('dueDate');
-  const watchedRrule = watch('rrule');
+  const isPending =
+    createTask.isPending ||
+    updateTask.isPending ||
+    deleteTask.isPending ||
+    replaceReminder.isPending;
 
-  // Determine if current rrule is a custom (non-preset) value
-  const isCustomRrule = useMemo(() => {
-    if (!watchedRrule) return false;
-    return !RECURRENCE_PRESETS.some((p) => p.value === watchedRrule);
-  }, [watchedRrule]);
+  // ─── Submit ─────────────────────────────────────────────────────
 
-  // ─── Submit Handler ─────────────────────────────────────────────
+  const create = (values: TaskFormValues) => {
+    const minutesBefore = reminderMinutes(values.reminder);
+    createTask.mutate(
+      {
+        title: values.title,
+        description: textToDescription(values.description) || null,
+        dueAt: toDueAt(values, timezone),
+        priority: values.priority,
+        categoryId: values.categoryId,
+        rrule: values.rrule || null,
+        ...(minutesBefore !== null && { reminder: { minutesBefore, method: reminderMethod } }),
+      },
+      { onSuccess: onClose },
+    );
+  };
 
-  const buildApiPayload = useCallback(
-    (data: TaskFormValues) => {
-      // Build dueAt from date + time in user's timezone
-      let dueAt: string | null = null;
-      if (data.dueDate) {
-        const timeStr = data.dueTime || '23:59';
-        const dueZoned = parseISO(`${data.dueDate}T${timeStr}`);
-        const dueUtc = fromZonedTime(dueZoned, userTimezone);
-        dueAt = dueUtc.toISOString();
-      }
+  /** A failed step has already said so in a toast. */
+  const save = async (values: TaskFormValues, scope?: EditScope) => {
+    if (!occurrence) return;
+    const { task, dueAt } = occurrence;
+    const data = changedFields(values, initial, timezone);
+    const changesReminder = values.reminder !== initial.reminder;
+    const hasChanges = Object.keys(data).length > 0;
 
-      const reminderValue = data.reminderMinutes;
-      const reminderMinutes =
-        reminderValue && reminderValue !== 'none' ? Number(reminderValue) : null;
-
-      const rrule = data.rrule && data.rrule !== '_none' ? data.rrule : null;
-
-      return {
-        title: data.title,
-        description: data.description || null,
-        dueAt,
-        priority: data.priority,
-        categoryId: data.categoryId,
-        rrule,
-        ...(reminderMinutes != null
-          ? { reminder: { minutesBefore: reminderMinutes, method: reminderMethod } }
-          : {}),
-      };
-    },
-    [userTimezone, reminderMethod],
-  );
-
-  const submitWithScope = useCallback(
-    (data: TaskFormValues, scope?: EditScope) => {
-      const payload = buildApiPayload(data);
-
-      if (isEditMode && taskId) {
-        // For updates, also include status
-        const updatePayload = {
-          ...payload,
-          status: data.status,
-        };
-        updateTask.mutate(
-          {
-            taskId,
-            data: updatePayload,
-            scope,
-            instanceDate: instanceDate ?? existingTask?.instanceDate ?? undefined,
-          },
-          { onSuccess: () => closeTaskDrawer() },
-        );
-      } else {
-        createTask.mutate(payload, { onSuccess: () => closeTaskDrawer() });
-      }
-    },
-    [
-      isEditMode,
-      taskId,
-      instanceDate,
-      existingTask,
-      buildApiPayload,
-      updateTask,
-      createTask,
-      closeTaskDrawer,
-    ],
-  );
-
-  const onSubmit = useCallback(
-    (data: TaskFormValues) => {
-      if (isEditMode && isRecurring) {
-        setScopeDialog({ open: true, action: 'edit', pendingData: data });
+    let targetId = task.id;
+    // Changing one occurrence, even only its reminder, first makes it a task of its own
+    if (hasChanges || (changesReminder && scope === 'instance')) {
+      try {
+        const saved = await updateTask.mutateAsync({
+          taskId: task.id,
+          data: hasChanges ? data : { title: values.title },
+          ...(scope && { scope, instanceDate: dueAt ?? undefined }),
+        });
+        targetId = saved.id;
+      } catch {
         return;
       }
-      submitWithScope(data);
-    },
-    [isEditMode, isRecurring, submitWithScope],
-  );
+    }
 
-  const handleScopeConfirm = useCallback(
-    (scope: EditScope) => {
-      if (scopeDialog.action === 'edit' && scopeDialog.pendingData) {
-        submitWithScope(scopeDialog.pendingData, scope);
-      } else if (scopeDialog.action === 'delete' && taskId) {
-        deleteTask.mutate(
-          {
-            taskId,
-            scope,
-            instanceDate: instanceDate ?? existingTask?.instanceDate ?? undefined,
-          },
-          { onSuccess: () => closeTaskDrawer() },
-        );
+    // Without a due date there is nothing left to remind of
+    if (changesReminder && values.dueDate) {
+      const minutesBefore = reminderMinutes(values.reminder);
+      try {
+        await replaceReminder.mutateAsync({
+          itemType: 'task',
+          itemId: targetId,
+          previousMinutes: reminderMinutes(initial.reminder),
+          next: minutesBefore === null ? null : { minutesBefore, method: reminderMethod },
+        });
+        if (!hasChanges && scope !== 'instance') toast.success('Reminder updated');
+      } catch {
+        if (!hasChanges) return;
       }
-    },
-    [scopeDialog, submitWithScope, taskId, instanceDate, existingTask, deleteTask, closeTaskDrawer],
-  );
+    }
+    onClose();
+  };
 
-  const handleDelete = useCallback(() => {
-    if (!taskId) return;
-    if (isRecurring) {
-      setScopeDialog({ open: true, action: 'delete' });
+  const onSubmit = (submitted: TaskFormValues) => {
+    const values = withoutOrphans(submitted);
+    if (!occurrence) {
+      create(values);
       return;
     }
-    deleteTask.mutate({ taskId }, { onSuccess: () => closeTaskDrawer() });
-  }, [taskId, isRecurring, deleteTask, closeTaskDrawer]);
+    const hasChanges =
+      values.reminder !== initial.reminder ||
+      Object.keys(changedFields(values, initial, timezone)).length > 0;
+    if (isRecurring && hasChanges) setScopeDialog({ action: 'edit', values });
+    else void save(values);
+  };
+
+  const handleScopeConfirm = (scope: EditScope) => {
+    if (!occurrence || !scopeDialog) return;
+    if (scopeDialog.action === 'edit') {
+      void save(scopeDialog.values, scope);
+      return;
+    }
+    deleteTask.mutate(
+      { taskId: occurrence.task.id, scope, instanceDate: occurrence.dueAt ?? undefined },
+      { onSuccess: onClose },
+    );
+  };
+
+  const handleDelete = () => {
+    if (!occurrence) return;
+    if (isRecurring) setScopeDialog({ action: 'delete' });
+    else deleteTask.mutate({ taskId: occurrence.task.id }, { onSuccess: onClose });
+  };
+
+  // ─── Render ─────────────────────────────────────────────────────
+
+  const needsDueDate = dueDate ? undefined : 'Set a due date first.';
 
   return (
     <>
-      <Sheet open={open} onOpenChange={(isOpen) => !isOpen && closeTaskDrawer()}>
-        <SheetContent
-          side="right"
-          className="w-full overflow-y-auto sm:max-w-lg"
-          // Focus the title here rather than with `autoFocus`: autoFocus fires
-          // during commit, before the dialog's focus scope takes over from the
-          // still-closing "New" menu, which pulls focus back and leaves the
-          // dialog to fall back to its close button.
-          onOpenAutoFocus={(e) => {
-            e.preventDefault();
-            setFocus('title');
-          }}
-        >
-          <SheetHeader>
-            <SheetTitle>{isEditMode ? 'Edit Task' : 'New Task'}</SheetTitle>
-          </SheetHeader>
-
-          <form onSubmit={handleSubmit(onSubmit)} className="mt-6 space-y-5" noValidate>
-            {/* Title */}
-            <div className="space-y-1.5">
-              <Label htmlFor="task-title">Title</Label>
-              <Input
-                id="task-title"
-                placeholder="Task title"
-                aria-describedby={errors.title ? 'task-title-error' : undefined}
-                aria-invalid={!!errors.title}
-                {...register('title')}
-              />
-              {errors.title && (
-                <p id="task-title-error" className="text-xs text-[var(--destructive)]" role="alert">
-                  {errors.title.message}
-                </p>
-              )}
-            </div>
-
-            {/* Due date */}
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="task-due-date">Due date</Label>
-                <Input id="task-due-date" type="date" {...register('dueDate')} />
-              </div>
-              {watchedDueDate && (
-                <div className="space-y-1.5">
-                  <Label htmlFor="task-due-time">Due time</Label>
-                  <Input id="task-due-time" type="time" {...register('dueTime')} />
-                </div>
-              )}
-            </div>
-
-            {/* Description */}
-            <div className="space-y-1.5">
-              <Label htmlFor="task-description">Description</Label>
-              <textarea
-                id="task-description"
-                className="flex min-h-[80px] w-full rounded-[var(--radius)] border border-[var(--input)] bg-[var(--background)] px-3 py-2 text-sm ring-offset-[var(--background)] placeholder:text-[var(--muted-foreground)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
-                placeholder="Add a description..."
-                {...register('description')}
-              />
-              {errors.description && (
-                <p className="text-xs text-[var(--destructive)]" role="alert">
-                  {errors.description.message}
-                </p>
-              )}
-            </div>
-
-            {/* Priority */}
-            <div className="space-y-1.5">
-              <Label>Priority</Label>
-              <Controller
-                name="priority"
-                control={control}
-                render={({ field }) => (
-                  <Select value={field.value} onValueChange={field.onChange}>
-                    <SelectTrigger>
-                      <SelectValue placeholder="Select priority" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {PRIORITY_OPTIONS.map((opt) => (
-                        <SelectItem key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                )}
-              />
-            </div>
-
-            {/* Status (only in edit mode) */}
-            {isEditMode && (
-              <div className="space-y-1.5">
-                <Label>Status</Label>
-                <Controller
-                  name="status"
-                  control={control}
-                  render={({ field }) => (
-                    <Select value={field.value} onValueChange={field.onChange}>
-                      <SelectTrigger>
-                        <SelectValue placeholder="Select status" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {STATUS_OPTIONS.map((opt) => (
-                          <SelectItem key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  )}
-                />
-              </div>
-            )}
-
-            {/* Category */}
-            <div className="space-y-1.5">
-              <Label>Category</Label>
-              <Controller
-                name="categoryId"
-                control={control}
-                render={({ field }) => (
-                  <Select value={field.value} onValueChange={field.onChange}>
-                    <SelectTrigger>
-                      <SelectValue placeholder="Select category" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {categories.map((cat) => (
-                        <SelectItem key={cat.id} value={cat.id}>
-                          <div className="flex items-center gap-2">
-                            <span
-                              className="inline-block h-3 w-3 shrink-0 rounded-full"
-                              style={{ backgroundColor: cat.color }}
-                            />
-                            {cat.name}
-                          </div>
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                )}
-              />
-              {errors.categoryId && (
-                <p className="text-xs text-[var(--destructive)]" role="alert">
-                  {errors.categoryId.message}
-                </p>
-              )}
-            </div>
-
-            {/* Recurrence */}
-            <div className="space-y-1.5">
-              <Label>Repeat</Label>
-              <Controller
-                name="rrule"
-                control={control}
-                render={({ field }) => (
-                  <Select
-                    value={isCustomRrule ? '_custom_set' : field.value || '_none'}
-                    onValueChange={(v) => {
-                      if (v === '_custom') {
-                        setRecurrenceBuilderOpen(true);
-                        return;
-                      }
-                      if (v === '_custom_set') {
-                        setRecurrenceBuilderOpen(true);
-                        return;
-                      }
-                      field.onChange(v === '_none' ? '' : v);
-                    }}
-                  >
-                    <SelectTrigger>
-                      <SelectValue placeholder="Does not repeat" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {RECURRENCE_PRESETS.map((preset) => (
-                        <SelectItem key={preset.value || '_none'} value={preset.value || '_none'}>
-                          {preset.label}
-                        </SelectItem>
-                      ))}
-                      {isCustomRrule && <SelectItem value="_custom_set">Custom rule</SelectItem>}
-                    </SelectContent>
-                  </Select>
-                )}
-              />
-            </div>
-
-            {/* Reminder */}
-            <div className="space-y-1.5">
-              <Label>Reminder</Label>
-              <Controller
-                name="reminderMinutes"
-                control={control}
-                render={({ field }) => (
-                  <Select value={field.value ?? 'none'} onValueChange={field.onChange}>
-                    <SelectTrigger>
-                      <SelectValue placeholder="No reminder" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {REMINDER_PRESETS.map((preset) => (
-                        <SelectItem key={preset.value} value={preset.value}>
-                          {preset.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                )}
-              />
-            </div>
-
-            {/* Footer */}
-            <SheetFooter className="flex-row gap-2 pt-4">
-              {isEditMode && (
-                <Button
-                  type="button"
-                  variant="destructive"
-                  onClick={handleDelete}
-                  disabled={deleteTask.isPending}
-                >
-                  Delete
-                </Button>
-              )}
-              <div className="flex-1" />
-              <Button type="button" variant="outline" onClick={closeTaskDrawer}>
-                Cancel
-              </Button>
-              <Button
-                type="submit"
-                disabled={isSubmitting || createTask.isPending || updateTask.isPending}
-              >
-                {isEditMode ? 'Save' : 'Create'}
-              </Button>
-            </SheetFooter>
-          </form>
-        </SheetContent>
-      </Sheet>
-
-      {/* Scope dialog for recurring tasks */}
-      <RecurrenceScopeDialog
-        open={scopeDialog.open}
-        onClose={() => setScopeDialog((s) => ({ ...s, open: false }))}
-        onConfirm={handleScopeConfirm}
-        action={scopeDialog.action}
-      />
-
-      {/* Recurrence builder modal (lazy-loaded) */}
-      {recurrenceBuilderOpen && (
-        <Suspense fallback={null}>
-          <LazyRecurrenceBuilderModal
-            open={recurrenceBuilderOpen}
-            onOpenChange={setRecurrenceBuilderOpen}
-            initialRrule={watchedRrule || null}
-            startDate={watchedDueDate || format(new Date(), 'yyyy-MM-dd')}
-            onSave={(rrule) => setValue('rrule', rrule)}
+      <form onSubmit={handleSubmit(onSubmit)} className="mt-6 space-y-5" noValidate>
+        <FormField id="task-title" label="Title" error={errors.title?.message}>
+          <Input
+            placeholder="Task title"
+            {...fieldProps('task-title', errors.title?.message)}
+            {...register('title')}
           />
-        </Suspense>
-      )}
+        </FormField>
+
+        <div className="grid grid-cols-2 gap-3">
+          <FormField id="task-due-date" label="Due date">
+            <Input id="task-due-date" type="date" {...register('dueDate')} />
+          </FormField>
+          {dueDate && (
+            <FormField id="task-due-time" label="Due time">
+              <Input id="task-due-time" type="time" {...register('dueTime')} />
+            </FormField>
+          )}
+        </div>
+
+        <FormField id="task-description" label="Description" error={errors.description?.message}>
+          <textarea
+            className={textareaClass}
+            placeholder="Add a description..."
+            {...fieldProps('task-description', errors.description?.message)}
+            {...register('description')}
+          />
+        </FormField>
+
+        <Controller
+          name="priority"
+          control={control}
+          render={({ field }) => (
+            <SelectField
+              id="task-priority"
+              label="Priority"
+              value={field.value}
+              onValueChange={field.onChange}
+              options={PRIORITY_OPTIONS}
+            />
+          )}
+        />
+
+        {occurrence && (
+          <Controller
+            name="status"
+            control={control}
+            render={({ field }) => (
+              <SelectField
+                id="task-status"
+                label="Status"
+                value={field.value}
+                onValueChange={field.onChange}
+                options={STATUS_OPTIONS}
+              />
+            )}
+          />
+        )}
+
+        <Controller
+          name="categoryId"
+          control={control}
+          render={({ field }) => (
+            <CategoryField
+              id="task-category"
+              value={field.value}
+              onValueChange={field.onChange}
+              error={errors.categoryId?.message}
+            />
+          )}
+        />
+
+        <Controller
+          name="rrule"
+          control={control}
+          render={({ field }) => (
+            <RecurrenceField
+              id="task-repeat"
+              value={dueDate ? field.value : ''}
+              onValueChange={field.onChange}
+              startDate={dueDate}
+              item="task"
+              disabled={!dueDate}
+              hint={needsDueDate}
+            />
+          )}
+        />
+
+        <Controller
+          name="reminder"
+          control={control}
+          render={({ field }) => (
+            <ReminderField
+              id="task-reminder"
+              value={dueDate ? field.value : NO_REMINDER}
+              onValueChange={field.onChange}
+              atTimeLabel="At due time"
+              disabled={!dueDate}
+              hint={needsDueDate}
+            />
+          )}
+        />
+
+        <ItemFormFooter
+          isEdit={!!occurrence}
+          isPending={isPending}
+          onCancel={onClose}
+          onDelete={handleDelete}
+        />
+      </form>
+
+      <RecurrenceScopeDialog
+        open={!!scopeDialog}
+        onClose={() => setScopeDialog(null)}
+        onConfirm={handleScopeConfirm}
+        action={scopeDialog?.action ?? 'edit'}
+        item="task"
+        // One occurrence cannot have a rule of its own
+        allowInstance={scopeDialog?.action !== 'edit' || scopeDialog.values.rrule === initial.rrule}
+      />
     </>
   );
 }

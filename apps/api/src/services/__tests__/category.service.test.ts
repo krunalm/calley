@@ -512,7 +512,7 @@ describe('CategoryService', () => {
 
       // Transaction should update events, update tasks, then delete category
       expect(db.transaction).toHaveBeenCalled();
-      expect(tx.update).toHaveBeenCalledTimes(2); // events + tasks reassignment
+      expect(tx.update).toHaveBeenCalledTimes(3); // events, tasks and event overrides
       expect(tx.delete).toHaveBeenCalledTimes(1); // category deletion
       expect(logger.info).toHaveBeenCalledWith(
         {
@@ -605,10 +605,10 @@ describe('CategoryService', () => {
 
       await service.deleteCategory(TEST_USER_ID, TEST_CATEGORY_ID);
 
-      // Two reassignment statements: events, then tasks.
-      expect(txUpdateChain.where).toHaveBeenCalledTimes(2);
+      // Three reassignment statements: events, event overrides, then tasks.
+      expect(txUpdateChain.where).toHaveBeenCalledTimes(3);
 
-      const [eventsWhere, tasksWhere] = txUpdateChain.where.mock.calls.map((call) =>
+      const [eventsWhere, , tasksWhere] = txUpdateChain.where.mock.calls.map((call) =>
         renderSql(call[0]),
       );
 

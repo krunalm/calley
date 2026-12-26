@@ -72,6 +72,8 @@ export interface User {
   timezone: string;
   weekStart: 0 | 1;
   timeFormat: '12h' | '24h';
+  /** False for accounts that only sign in through an OAuth provider. */
+  hasPassword: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -89,6 +91,8 @@ export interface Event {
   color: string | null;
   visibility: 'public' | 'private';
   rrule: string | null;
+  /** IANA zone a recurring series repeats in; null on one-off items. */
+  timezone: string | null;
   exDates: string[];
   recurringEventId: string | null;
   originalDate: string | null;
@@ -111,6 +115,8 @@ export interface Task {
   status: 'todo' | 'in_progress' | 'done';
   completedAt: string | null;
   rrule: string | null;
+  /** IANA zone a recurring series repeats in; null on one-off items. */
+  timezone: string | null;
   exDates: string[];
   recurringTaskId: string | null;
   originalDate: string | null;

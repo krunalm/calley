@@ -16,10 +16,11 @@ import {
 import { accountLockoutEmail } from '../emails/account-lockout';
 import { passwordResetEmail } from '../emails/password-reset';
 import { sendEmail } from '../lib/email';
-import { AppError } from '../lib/errors';
+import { AppError, isUniqueViolation } from '../lib/errors';
 import { logger } from '../lib/logger';
 import { lucia } from '../lib/lucia';
 import { auditService } from './audit.service';
+import { sseService } from './sse.service';
 
 import type {
   ChangePasswordInput,
@@ -40,6 +41,9 @@ const LOCKOUT_DURATION_MINUTES = 30;
 const MAX_SESSIONS_PER_USER = 10;
 const PASSWORD_RESET_TOKEN_EXPIRY_MS = 60 * 60 * 1000; // 1 hour
 const PASSWORD_RESET_TOKEN_EXPIRY_MINUTES = 60;
+
+/** How recently an account without a password must have signed in to be deleted. */
+const RECENT_LOGIN_MS = 15 * 60 * 1000;
 
 /** Argon2id parameters per spec §4.1 */
 const ARGON2_OPTIONS: argon2.HashOptions & { raw?: false } = {
@@ -104,9 +108,14 @@ function hashToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
 
+/** Base URL for links in emails. */
+function frontendUrl(): string {
+  return process.env.FRONTEND_URL || process.env.CORS_ORIGIN || 'http://localhost:5173';
+}
+
 function stripSensitiveFields(user: typeof users.$inferSelect) {
-  const { passwordHash: _, failedLogins: __, lockedUntil: ___, ...safeUser } = user;
-  return safeUser;
+  const { passwordHash, failedLogins: _, lockedUntil: __, ...safeUser } = user;
+  return { ...safeUser, hasPassword: passwordHash !== null };
 }
 
 async function enforceMaxSessions(userId: string): Promise<void> {
@@ -119,8 +128,18 @@ async function enforceMaxSessions(userId: string): Promise<void> {
     // Delete oldest sessions in parallel to make room for one new session
     const excessCount = userSessions.length - MAX_SESSIONS_PER_USER + 1;
     const sessionsToDelete = userSessions.slice(0, excessCount);
-    await Promise.all(sessionsToDelete.map((s) => lucia.invalidateSession(s.id)));
+    await endSessions(userId, sessionsToDelete);
   }
+}
+
+/** Invalidate sessions and close the live-update streams opened with them. */
+async function endSessions(userId: string, ended: { id: string }[]): Promise<void> {
+  await Promise.all(
+    ended.map(async ({ id }) => {
+      await lucia.invalidateSession(id);
+      sseService.disconnect(userId, { sessionId: id });
+    }),
+  );
 }
 
 // ─── Service ───────────────────────────────────────────────────────────
@@ -146,27 +165,37 @@ export class AuthService {
     // Hash password with Argon2id
     const passwordHash = await argon2.hash(data.password, ARGON2_OPTIONS);
 
-    // Create user
-    const [user] = await db
-      .insert(users)
-      .values({
-        email: data.email,
-        passwordHash,
-        name: data.name,
-        timezone: 'UTC',
-        weekStart: 0,
-        timeFormat: '12h',
-      })
-      .returning();
+    const user = await db
+      .transaction(async (tx) => {
+        const [created] = await tx
+          .insert(users)
+          .values({
+            email: data.email,
+            passwordHash,
+            name: data.name,
+            timezone: data.timezone ?? 'UTC',
+            weekStart: 0,
+            timeFormat: '12h',
+          })
+          .returning();
 
-    // Create default "Personal" category
-    await db.insert(calendarCategories).values({
-      userId: user.id,
-      name: 'Personal',
-      color: DEFAULT_CATEGORY_COLOR,
-      isDefault: true,
-      sortOrder: 0,
-    });
+        await tx.insert(calendarCategories).values({
+          userId: created.id,
+          name: 'Personal',
+          color: DEFAULT_CATEGORY_COLOR,
+          isDefault: true,
+          sortOrder: 0,
+        });
+
+        return created;
+      })
+      .catch((err) => {
+        // A simultaneous signup with the same address got there first.
+        if (isUniqueViolation(err)) {
+          throw new AppError(409, 'CONFLICT', 'An account with this email already exists');
+        }
+        throw err;
+      });
 
     // Create session
     await enforceMaxSessions(user.id);
@@ -292,22 +321,9 @@ export class AuthService {
           userAgent: meta.userAgent,
         });
 
-        // Send lockout warning email (fire-and-forget — don't block the response)
-        const frontendUrl =
-          process.env.FRONTEND_URL || process.env.CORS_ORIGIN || 'http://localhost:5173';
-        const resetPasswordUrl = `${frontendUrl}/forgot-password`;
-        const { html, text } = accountLockoutEmail({
-          lockoutDurationMinutes: LOCKOUT_DURATION_MINUTES,
-          resetPasswordUrl,
-        });
-        sendEmail({
-          to: user.email,
-          subject: 'Security Alert: Account Temporarily Locked — Calley',
-          html,
-          text,
-        }).catch((err) => {
-          logger.error({ err, userId: user.id }, 'Failed to send account lockout email');
-        });
+        // Only the attempt that crossed the threshold sends the email; others that were
+        // already being verified at that moment would repeat it.
+        if (newFailedLogins === LOCKOUT_THRESHOLD) this.sendLockoutEmail(user);
 
         throw new AppError(401, 'UNAUTHORIZED', 'Invalid email or password');
       }
@@ -362,21 +378,23 @@ export class AuthService {
       where: eq(users.email, data.email),
     });
 
-    // Always return success to prevent email enumeration.
-    // Only proceed with token creation + email if the user exists and has a password.
-    if (!user || !user.passwordHash) {
-      logger.info(
-        { email: data.email },
-        'Password reset requested for non-existent or OAuth-only email',
-      );
+    // OAuth-only accounts are included: the link proves control of the address, and it is
+    // the only way for them to set a password.
+    if (!user) {
+      logger.info('Password reset requested for an unknown address');
       return;
     }
 
+    // Not awaited: only registered addresses get this far, so waiting for the token and
+    // the email provider would reveal through response time which ones are.
+    this.sendPasswordReset(user).catch((err) => {
+      logger.error({ err, userId: user.id }, 'Failed to send password reset email');
+    });
+  }
+
+  private async sendPasswordReset(user: typeof users.$inferSelect): Promise<void> {
     // Generate a cryptographically random token (256-bit)
     const rawToken = randomBytes(32).toString('hex');
-    const tokenHash = hashToken(rawToken);
-
-    const expiresAt = new Date(Date.now() + PASSWORD_RESET_TOKEN_EXPIRY_MS);
 
     // Atomically invalidate existing tokens and insert the new one
     await db.transaction(async (tx) => {
@@ -387,37 +405,34 @@ export class AuthService {
 
       await tx.insert(passwordResetTokens).values({
         userId: user.id,
-        tokenHash,
-        expiresAt,
+        tokenHash: hashToken(rawToken),
+        expiresAt: new Date(Date.now() + PASSWORD_RESET_TOKEN_EXPIRY_MS),
       });
     });
 
-    // Build the reset URL
-    const frontendUrl =
-      process.env.FRONTEND_URL || process.env.CORS_ORIGIN || 'http://localhost:5173';
-    const resetUrl = `${frontendUrl}/reset-password?token=${rawToken}`;
-
-    // Send the email
     const { html, text } = passwordResetEmail({
-      resetUrl,
+      resetUrl: `${frontendUrl()}/reset-password?token=${rawToken}`,
       expiresInMinutes: PASSWORD_RESET_TOKEN_EXPIRY_MINUTES,
     });
 
-    try {
-      await sendEmail({
-        to: user.email,
-        subject: 'Reset Your Password — Calley',
-        html,
-        text,
-      });
+    await sendEmail({ to: user.email, subject: 'Reset Your Password — Calley', html, text });
+    logger.info({ userId: user.id }, 'Password reset email sent');
+  }
 
-      logger.info({ userId: user.id }, 'Password reset email sent');
-    } catch (err) {
-      logger.error(
-        { err, email: user.email, userId: user.id },
-        'Failed to send password reset email',
-      );
-    }
+  /** Fire-and-forget: a slow email provider must not delay the login response. */
+  private sendLockoutEmail(user: typeof users.$inferSelect): void {
+    const { html, text } = accountLockoutEmail({
+      lockoutDurationMinutes: LOCKOUT_DURATION_MINUTES,
+      resetPasswordUrl: `${frontendUrl()}/forgot-password`,
+    });
+    sendEmail({
+      to: user.email,
+      subject: 'Security Alert: Account Temporarily Locked — Calley',
+      html,
+      text,
+    }).catch((err) => {
+      logger.error({ err, userId: user.id }, 'Failed to send account lockout email');
+    });
   }
 
   /**
@@ -465,6 +480,7 @@ export class AuthService {
     // Invalidate all sessions for the user (force re-login) — outside transaction
     // since Lucia manages sessions independently
     await lucia.invalidateUserSessions(userId);
+    sseService.disconnect(userId);
 
     logger.info({ userId }, 'Password reset completed');
 
@@ -479,7 +495,7 @@ export class AuthService {
    * Invalidate the current session and return a blank cookie.
    */
   async logout(sessionId: string, userId: string, meta?: RequestMeta): Promise<{ cookie: Cookie }> {
-    await lucia.invalidateSession(sessionId);
+    await endSessions(userId, [{ id: sessionId }]);
     const cookie = lucia.createBlankSessionCookie();
 
     // Audit log
@@ -563,14 +579,22 @@ export class AuthService {
 
     const newPasswordHash = await argon2.hash(data.newPassword, ARGON2_OPTIONS);
 
-    await db.update(users).set({ passwordHash: newPasswordHash }).where(eq(users.id, userId));
+    await db.transaction(async (tx) => {
+      await tx.update(users).set({ passwordHash: newPasswordHash }).where(eq(users.id, userId));
+
+      // Whoever holds an unused reset link could otherwise undo this change.
+      await tx
+        .update(passwordResetTokens)
+        .set({ usedAt: new Date() })
+        .where(and(eq(passwordResetTokens.userId, userId), isNull(passwordResetTokens.usedAt)));
+    });
 
     // Invalidate all sessions except the current one
     const allSessions = await db.query.sessions.findMany({
       where: and(eq(sessions.userId, userId), ne(sessions.id, currentSessionId)),
     });
 
-    await Promise.all(allSessions.map((s) => lucia.invalidateSession(s.id)));
+    await endSessions(userId, allSessions);
 
     logger.info({ userId }, 'Password changed');
 
@@ -584,10 +608,15 @@ export class AuthService {
   }
 
   /**
-   * Delete the current user's account after verifying password.
+   * Delete the current user's account after confirming it is them: with their password,
+   * or, for accounts that have none, with their email and a recent sign-in.
    * Database cascades handle related data cleanup.
    */
-  async deleteAccount(userId: string, data: DeleteAccountInput, meta?: RequestMeta): Promise<void> {
+  async deleteAccount(
+    userId: string,
+    data: DeleteAccountInput,
+    meta?: RequestMeta & { sessionCreatedAt?: Date },
+  ): Promise<void> {
     const user = await db.query.users.findFirst({
       where: eq(users.id, userId),
     });
@@ -596,18 +625,30 @@ export class AuthService {
       throw new AppError(404, 'NOT_FOUND', 'User not found');
     }
 
-    // Require password verification for deletion
-    if (!user.passwordHash) {
-      throw new AppError(400, 'VALIDATION_ERROR', 'Cannot verify identity for this account');
+    if (user.passwordHash) {
+      const validPassword =
+        !!data.password && (await argon2.verify(user.passwordHash, data.password));
+      if (!validPassword) {
+        // Not UNAUTHORIZED, which tells the client its session is over.
+        throw new AppError(401, 'INVALID_CREDENTIALS', 'Password is incorrect');
+      }
+    } else {
+      if (data.confirmEmail !== user.email.toLowerCase()) {
+        throw new AppError(422, 'VALIDATION_ERROR', 'Type your email address to confirm');
+      }
+      const signedInAt = meta?.sessionCreatedAt?.getTime() ?? 0;
+      if (Date.now() - signedInAt > RECENT_LOGIN_MS) {
+        throw new AppError(
+          403,
+          'FORBIDDEN',
+          'For your security, sign out and back in, then delete your account',
+        );
+      }
     }
 
-    const validPassword = await argon2.verify(user.passwordHash, data.password);
-    if (!validPassword) {
-      throw new AppError(401, 'UNAUTHORIZED', 'Password is incorrect');
-    }
-
-    // Audit log (before deletion, so userId is still valid in audit_logs via SET NULL)
-    auditService.log({
+    // Awaited: the entry references the user, so it has to be written before the delete
+    // (which then clears the reference).
+    await auditService.log({
       action: 'account.delete',
       userId,
       ipAddress: meta?.ipAddress,
@@ -616,6 +657,7 @@ export class AuthService {
 
     // Invalidate all sessions first
     await lucia.invalidateUserSessions(userId);
+    sseService.disconnect(userId);
 
     // Delete user — FK cascades handle all related data
     await db.delete(users).where(eq(users.id, userId));
@@ -643,6 +685,7 @@ export class AuthService {
       avatarUrl: string | null;
     },
     meta: RequestMeta,
+    timezone = 'UTC',
   ): Promise<{ cookie: Cookie }> {
     // Edge case: OAuth provider doesn't return email
     if (!profile.email) {
@@ -742,7 +785,7 @@ export class AuthService {
           passwordHash: null, // OAuth-only user, no password
           name: profile.name || email.split('@')[0],
           avatarUrl: profile.avatarUrl,
-          timezone: 'UTC',
+          timezone,
           weekStart: 0,
           timeFormat: '12h',
         })
@@ -994,7 +1037,7 @@ export class AuthService {
       throw new AppError(404, 'NOT_FOUND', 'Session not found');
     }
 
-    await lucia.invalidateSession(target.id);
+    await endSessions(userId, [target]);
     logger.info({ userId }, 'Session revoked');
   }
 
@@ -1009,7 +1052,7 @@ export class AuthService {
       where: and(eq(sessions.userId, userId), ne(sessions.id, currentSessionId)),
     });
 
-    await Promise.all(otherSessions.map((s) => lucia.invalidateSession(s.id)));
+    await endSessions(userId, otherSessions);
 
     logger.info({ userId, revokedCount: otherSessions.length }, 'All other sessions revoked');
 

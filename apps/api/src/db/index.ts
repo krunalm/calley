@@ -2,6 +2,7 @@ import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
 
 import { logger as appLogger } from '../lib/logger';
+import { parseQueryTimeout } from '../lib/query-timeout';
 import * as schema from './schema';
 
 import type { Logger } from 'drizzle-orm/logger';
@@ -12,9 +13,7 @@ if (!databaseUrl) {
 }
 
 const poolMax = Number(process.env.DB_POOL_MAX) || 20;
-const parsedTimeout = Number(process.env.DB_QUERY_TIMEOUT);
-const queryTimeout =
-  process.env.DB_QUERY_TIMEOUT === undefined || Number.isNaN(parsedTimeout) ? 30 : parsedTimeout;
+const queryTimeout = parseQueryTimeout(process.env.DB_QUERY_TIMEOUT);
 
 const client = postgres(databaseUrl, {
   max: poolMax,

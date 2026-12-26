@@ -1,16 +1,36 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef } from 'react';
+import { useEffect } from 'react';
 import { toast } from 'sonner';
 
+import { API_URL, verifySession } from '@/lib/api-client';
 import { queryKeys } from '@/lib/query-keys';
-
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000';
 
 /** Maximum reconnect delay in ms (30 seconds) */
 const MAX_RECONNECT_DELAY = 30_000;
 
 /** Base reconnect delay in ms */
 const BASE_RECONNECT_DELAY = 1_000;
+
+/**
+ * How long to gather pushed changes before refetching. The stream also echoes this
+ * tab's own edits, and one user action can cause several messages.
+ */
+const REFRESH_DELAY = 150;
+
+const { events, tasks, categories } = queryKeys;
+
+/** Which cached data each pushed message makes out of date. */
+const STALE_AFTER: Record<string, readonly (readonly string[])[]> = {
+  'event:created': [events.all],
+  'event:updated': [events.all],
+  'event:deleted': [events.all],
+  'task:created': [tasks.all],
+  'task:updated': [tasks.all],
+  'task:deleted': [tasks.all],
+  // Events and tasks reference categories
+  'category:updated': [categories.all, events.all, tasks.all],
+  'category:deleted': [categories.all, events.all, tasks.all],
+};
 
 /**
  * Hook that establishes an SSE connection to the backend and
@@ -21,116 +41,60 @@ const BASE_RECONNECT_DELAY = 1_000;
  */
 export function useSSE() {
   const queryClient = useQueryClient();
-  const retryCountRef = useRef(0);
-  const eventSourceRef = useRef<EventSource | null>(null);
 
   useEffect(() => {
-    let mounted = true;
+    let source: EventSource | undefined;
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+    let failures = 0;
+    let isReconnect = false;
+    const stale = new Set<readonly string[]>();
+
+    function markStale(keys: readonly (readonly string[])[]) {
+      for (const key of keys) stale.add(key);
+      refreshTimer ??= setTimeout(() => {
+        refreshTimer = undefined;
+        for (const queryKey of stale) queryClient.invalidateQueries({ queryKey });
+        stale.clear();
+      }, REFRESH_DELAY);
+    }
 
     function connect() {
-      if (!mounted) return;
-
-      // Connect to SSE stream. withCredentials ensures the session cookie
-      // is sent with the request — including on EventSource's automatic
-      // reconnects, which are ordinary same-site GETs.
-      const es = new EventSource(`${API_URL}/stream`, {
-        withCredentials: true,
-      });
-
-      eventSourceRef.current = es;
+      // withCredentials ensures the session cookie is sent with the request.
+      const es = new EventSource(`${API_URL}/stream`, { withCredentials: true });
+      source = es;
 
       es.onopen = () => {
-        retryCountRef.current = 0;
+        failures = 0;
+        // Whatever changed while disconnected was never pushed here.
+        if (isReconnect) markStale([categories.all, events.all, tasks.all]);
+        isReconnect = true;
       };
 
-      // ─── Event handlers ─────────────────────────────────────
-
-      es.addEventListener('event:created', () => {
-        queryClient.invalidateQueries({ queryKey: queryKeys.events.all });
-      });
-
-      es.addEventListener('event:updated', (e) => {
-        queryClient.invalidateQueries({ queryKey: queryKeys.events.all });
-        // Notify about concurrent edits from another tab/device
-        try {
-          const data = JSON.parse(e.data) as { title?: string };
-          if (data.title) {
-            toast.info(`Event updated: ${data.title}`, { duration: 3000 });
-          }
-        } catch {
-          // Silent refresh is fine
-        }
-      });
-
-      es.addEventListener('event:deleted', () => {
-        queryClient.invalidateQueries({ queryKey: queryKeys.events.all });
-      });
-
-      es.addEventListener('task:created', () => {
-        queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
-      });
-
-      es.addEventListener('task:updated', (e) => {
-        queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
-        try {
-          const data = JSON.parse(e.data) as { title?: string };
-          if (data.title) {
-            toast.info(`Task updated: ${data.title}`, { duration: 3000 });
-          }
-        } catch {
-          // Silent refresh is fine
-        }
-      });
-
-      es.addEventListener('task:deleted', () => {
-        queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
-      });
-
-      es.addEventListener('category:updated', () => {
-        queryClient.invalidateQueries({ queryKey: queryKeys.categories.all });
-        // Events and tasks reference categories
-        queryClient.invalidateQueries({ queryKey: queryKeys.events.all });
-        queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
-      });
-
-      es.addEventListener('category:deleted', () => {
-        queryClient.invalidateQueries({ queryKey: queryKeys.categories.all });
-        queryClient.invalidateQueries({ queryKey: queryKeys.events.all });
-        queryClient.invalidateQueries({ queryKey: queryKeys.tasks.all });
-      });
+      for (const [type, keys] of Object.entries(STALE_AFTER)) {
+        es.addEventListener(type, () => markStale(keys));
+      }
 
       es.addEventListener('reminder:fired', (e) => {
         try {
-          const data = JSON.parse(e.data) as {
-            title: string;
-            itemType: string;
-          };
+          const data = JSON.parse(e.data) as { title: string; itemType: string };
           const label = data.itemType === 'task' ? 'Task' : 'Event';
-          toast.info(`${label} reminder: ${data.title}`, {
-            duration: 8000,
-          });
+          toast.info(`${label} reminder: ${data.title}`, { duration: 8000 });
         } catch {
-          toast.info('You have a reminder', {
-            duration: 8000,
-          });
+          toast.info('You have a reminder', { duration: 8000 });
         }
       });
 
-      // ─── Error & reconnect ──────────────────────────────────
-
       es.onerror = () => {
         es.close();
-        eventSourceRef.current = null;
-
-        if (!mounted) return;
+        failures++;
+        // The stream cannot tell a network blip from being signed out elsewhere, and
+        // the server closes it when a session ends.
+        void verifySession();
 
         // Exponential backoff with jitter
-        const delay = Math.min(
-          BASE_RECONNECT_DELAY * Math.pow(2, retryCountRef.current) + Math.random() * 1000,
-          MAX_RECONNECT_DELAY,
-        );
-        retryCountRef.current++;
+        const backoff = BASE_RECONNECT_DELAY * Math.pow(2, failures - 1);
+        const delay = Math.min(backoff + Math.random() * 1000, MAX_RECONNECT_DELAY);
         reconnectTimer = setTimeout(connect, delay);
       };
     }
@@ -138,14 +102,9 @@ export function useSSE() {
     connect();
 
     return () => {
-      mounted = false;
-      if (reconnectTimer !== undefined) {
-        clearTimeout(reconnectTimer);
-      }
-      if (eventSourceRef.current) {
-        eventSourceRef.current.close();
-        eventSourceRef.current = null;
-      }
+      clearTimeout(reconnectTimer);
+      clearTimeout(refreshTimer);
+      source?.close();
     };
   }, [queryClient]);
 }

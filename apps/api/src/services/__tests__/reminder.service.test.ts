@@ -8,11 +8,13 @@ vi.mock('../../db', () => {
       events: { findFirst: vi.fn() },
       tasks: { findFirst: vi.fn() },
       reminders: { findFirst: vi.fn(), findMany: vi.fn() },
+      eventExceptions: { findMany: vi.fn().mockResolvedValue([]) },
     },
     insert: vi.fn(),
     update: vi.fn(),
     delete: vi.fn(),
     select: vi.fn(),
+    selectDistinct: vi.fn(),
   };
   return { db: mockDb };
 });
@@ -31,6 +33,7 @@ vi.mock('../../lib/queue', () => ({
     add: vi.fn().mockResolvedValue(undefined),
     getJob: vi.fn().mockResolvedValue(null),
   },
+  withQueueTimeout: (operation: Promise<unknown>) => operation,
 }));
 
 import { db } from '../../db';
@@ -102,6 +105,21 @@ function mockDeleteChain() {
   return chain;
 }
 
+/** The page of recurring items whose reminders lapsed, read once per item type. */
+function mockLapsedRecurringItems(items: { userId: string; itemId: string }[]) {
+  const chain = {
+    from: vi.fn().mockReturnThis(),
+    innerJoin: vi.fn().mockReturnThis(),
+    where: vi.fn().mockReturnThis(),
+    orderBy: vi.fn().mockReturnThis(),
+    limit: vi.fn().mockResolvedValueOnce(items).mockResolvedValue([]),
+  };
+  vi.mocked(db.selectDistinct).mockReturnValue(chain as never);
+}
+
+/** The queue's id for one firing. */
+const jobIdFor = (triggerAt: Date, id = TEST_REMINDER_ID) => `${id}-${triggerAt.getTime()}`;
+
 // ─── Tests ──────────────────────────────────────────────────────────
 
 describe('ReminderService', () => {
@@ -111,6 +129,7 @@ describe('ReminderService', () => {
     vi.clearAllMocks();
     // Default: the item is well under the per-item reminder cap.
     mockReminderCount(0);
+    mockLapsedRecurringItems([]);
     service = new ReminderService();
   });
 
@@ -170,9 +189,7 @@ describe('ReminderService', () => {
           itemId: TEST_EVENT_ID,
           method: 'push',
         }),
-        expect.objectContaining({
-          jobId: TEST_REMINDER_ID,
-        }),
+        expect.objectContaining({ jobId: jobIdFor(reminderRow.triggerAt) }),
       );
     });
 
@@ -311,7 +328,7 @@ describe('ReminderService', () => {
         'send-reminder',
         expect.any(Object),
         expect.objectContaining({
-          jobId: TEST_REMINDER_ID,
+          jobId: jobIdFor(triggerAt),
           delay: expect.any(Number),
         }),
       );
@@ -387,7 +404,7 @@ describe('ReminderService', () => {
 
       await service.deleteReminder(TEST_USER_ID, TEST_REMINDER_ID);
 
-      expect(reminderQueue.getJob).toHaveBeenCalledWith(TEST_REMINDER_ID);
+      expect(reminderQueue.getJob).toHaveBeenCalledWith(jobIdFor(reminderRow.triggerAt));
       expect(mockJob.remove).toHaveBeenCalled();
       expect(db.delete).toHaveBeenCalled();
     });
@@ -478,7 +495,7 @@ describe('ReminderService', () => {
       expect(reminderQueue.add).toHaveBeenCalledTimes(2);
       expect(logger.info).toHaveBeenCalledWith(
         expect.objectContaining({ total: 2, enqueued: 2 }),
-        'Re-enqueued missed reminders',
+        'Re-enqueued pending reminders',
       );
     });
 
@@ -488,7 +505,6 @@ describe('ReminderService', () => {
       await service.reEnqueueMissedReminders();
 
       expect(reminderQueue.add).not.toHaveBeenCalled();
-      expect(logger.info).toHaveBeenCalledWith('No missed reminders to re-enqueue');
     });
 
     it('should continue processing when individual re-enqueue fails', async () => {
@@ -524,7 +540,7 @@ describe('ReminderService', () => {
       // Logs total=3, enqueued=2 (since 1 failed)
       expect(logger.info).toHaveBeenCalledWith(
         expect.objectContaining({ total: 3, enqueued: 2 }),
-        'Re-enqueued missed reminders',
+        'Re-enqueued pending reminders',
       );
     });
 
@@ -541,7 +557,7 @@ describe('ReminderService', () => {
         'send-reminder',
         expect.any(Object),
         expect.objectContaining({
-          jobId: 'missed12345678901234567a',
+          jobId: jobIdFor(pastTrigger, 'missed12345678901234567a'),
           delay: 0,
         }),
       );
@@ -554,100 +570,168 @@ describe('ReminderService', () => {
   // time. Rescheduling an event left its reminder pinned to the old absolute
   // time, while the notification body was rendered from the item's new time.
   describe('resyncItemReminders', () => {
+    const resync = () => service.resyncItemReminders(TEST_USER_ID, 'event', TEST_EVENT_ID);
+
+    function mockEvent(row: Record<string, unknown> | undefined) {
+      vi.mocked(db.query.events.findFirst).mockResolvedValue(row as never);
+    }
+
+    function mockReminders(rows: unknown[]) {
+      vi.mocked(db.query.reminders.findMany).mockResolvedValueOnce(rows as never);
+    }
+
     it('should recompute triggerAt and re-arm the job when the item moves', async () => {
       const reminder = makeReminderRow(); // 15 min before 2026-04-15T10:00:00Z
-      (db.query.reminders.findMany as ReturnType<typeof vi.fn>).mockResolvedValueOnce([reminder]);
+      mockReminders([reminder]);
+      mockEvent({ startAt: new Date('2026-04-15T18:00:00Z') });
       const updateChain = mockUpdateChain();
-      (reminderQueue.getJob as ReturnType<typeof vi.fn>).mockResolvedValueOnce(null);
+      const stale = { remove: vi.fn().mockResolvedValue(undefined) };
+      vi.mocked(reminderQueue.getJob).mockResolvedValueOnce(stale as never);
 
-      const newStart = new Date('2026-04-15T18:00:00Z');
-      await service.resyncItemReminders(TEST_USER_ID, 'event', TEST_EVENT_ID, newStart);
+      await resync();
 
       // Stored triggerAt follows the item: 18:00 - 15 min = 17:45.
-      expect(updateChain.set).toHaveBeenCalledWith({
-        triggerAt: new Date('2026-04-15T17:45:00Z'),
-      });
+      const triggerAt = new Date('2026-04-15T17:45:00Z');
+      expect(updateChain.set).toHaveBeenCalledWith({ triggerAt, sentAt: null });
 
-      // And the delayed job is re-armed for the new time.
+      expect(reminderQueue.getJob).toHaveBeenCalledWith(jobIdFor(reminder.triggerAt));
+      expect(stale.remove).toHaveBeenCalled();
+      expect(reminderQueue.add).toHaveBeenCalledWith(
+        'send-reminder',
+        expect.any(Object),
+        expect.objectContaining({ jobId: jobIdFor(triggerAt) }),
+      );
+    });
+
+    it('should leave triggerAt alone when the time is unchanged', async () => {
+      mockReminders([makeReminderRow()]);
+      mockEvent({ startAt: EVENT_START });
+      mockUpdateChain();
+
+      await resync();
+
+      expect(db.update).not.toHaveBeenCalled();
+      expect(reminderQueue.add).not.toHaveBeenCalled();
+    });
+
+    it('should not touch reminders of a one-off item that were already sent', async () => {
+      mockReminders([makeReminderRow({ sentAt: new Date() })]);
+      mockEvent({ startAt: new Date('2026-04-15T18:00:00Z') });
+      mockUpdateChain();
+
+      await resync();
+
+      expect(db.update).not.toHaveBeenCalled();
+      expect(reminderQueue.add).not.toHaveBeenCalled();
+    });
+
+    // The job id includes the trigger time, so a stale job that could not be removed
+    // does not stop the new one from being added — and finds nothing due when it runs.
+    it('should still re-arm when clearing the stale job failed', async () => {
+      mockReminders([makeReminderRow()]);
+      mockEvent({ startAt: new Date('2026-04-15T18:00:00Z') });
+      mockUpdateChain();
+      vi.mocked(reminderQueue.getJob).mockRejectedValueOnce(new Error('Redis connection lost'));
+
+      await resync();
+
       expect(reminderQueue.add).toHaveBeenCalledTimes(1);
-      const [, , opts] = (reminderQueue.add as ReturnType<typeof vi.fn>).mock.calls[0];
-      expect(opts.jobId).toBe(TEST_REMINDER_ID);
-      expect(opts.delay).toBe(Math.max(0, new Date('2026-04-15T17:45:00Z').getTime() - Date.now()));
-    });
-
-    it('should leave triggerAt alone when the reference time is unchanged', async () => {
-      const reminder = makeReminderRow();
-      (db.query.reminders.findMany as ReturnType<typeof vi.fn>).mockResolvedValueOnce([reminder]);
-      mockUpdateChain();
-
-      await service.resyncItemReminders(TEST_USER_ID, 'event', TEST_EVENT_ID, EVENT_START);
-
-      expect(db.update).not.toHaveBeenCalled();
-      expect(reminderQueue.add).not.toHaveBeenCalled();
-    });
-
-    it('should not touch reminders that have already been sent', async () => {
-      // Already-sent reminders are excluded by the query itself.
-      (db.query.reminders.findMany as ReturnType<typeof vi.fn>).mockResolvedValueOnce([]);
-      mockUpdateChain();
-
-      await service.resyncItemReminders(
-        TEST_USER_ID,
-        'event',
-        TEST_EVENT_ID,
-        new Date('2026-04-15T18:00:00Z'),
-      );
-
-      expect(db.update).not.toHaveBeenCalled();
-      expect(reminderQueue.add).not.toHaveBeenCalled();
-    });
-
-    // Regression: removeReminderJob swallowed transient getJob/remove failures and
-    // returned void, so the caller carried on to enqueueReminderJob. BullMQ ignores
-    // `add` for an id that still exists, so the stale job stayed armed at the OLD
-    // trigger time while PostgreSQL held the new one — and because the job id is the
-    // reminder id, startup recovery could not replace it either.
-    it('should not re-arm the job when clearing the stale one failed', async () => {
-      (db.query.reminders.findMany as ReturnType<typeof vi.fn>).mockResolvedValueOnce([
-        makeReminderRow(),
-      ]);
-      const updateChain = mockUpdateChain();
-      (reminderQueue.getJob as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
-        new Error('Redis connection lost'),
-      );
-
-      await service.resyncItemReminders(
-        TEST_USER_ID,
-        'event',
-        TEST_EVENT_ID,
-        new Date('2026-04-15T18:00:00Z'),
-      );
-
-      // The durable state is still corrected...
-      expect(updateChain.set).toHaveBeenCalledWith({
-        triggerAt: new Date('2026-04-15T17:45:00Z'),
-      });
-
-      // ...but no misleading no-op add is issued on top of the surviving job.
-      expect(reminderQueue.add).not.toHaveBeenCalled();
-      expect(logger.error).toHaveBeenCalledWith(
-        expect.objectContaining({ reminderId: TEST_REMINDER_ID }),
-        'Could not clear the previous reminder job; the queue still holds the old trigger time',
-      );
     });
 
     it('should cancel the queued job when a task loses its due date', async () => {
       const job = { remove: vi.fn().mockResolvedValue(undefined) };
-      (reminderQueue.getJob as ReturnType<typeof vi.fn>).mockResolvedValueOnce(job);
-      (db.query.reminders.findMany as ReturnType<typeof vi.fn>).mockResolvedValueOnce([
-        makeReminderRow({ itemType: 'task', itemId: TEST_TASK_ID }),
-      ]);
+      vi.mocked(reminderQueue.getJob).mockResolvedValueOnce(job as never);
+      mockReminders([makeReminderRow({ itemType: 'task', itemId: TEST_TASK_ID })]);
+      vi.mocked(db.query.tasks.findFirst).mockResolvedValue({ dueAt: null } as never);
       mockUpdateChain();
 
-      await service.resyncItemReminders(TEST_USER_ID, 'task', TEST_TASK_ID, null);
+      await service.resyncItemReminders(TEST_USER_ID, 'task', TEST_TASK_ID);
 
       expect(job.remove).toHaveBeenCalledTimes(1);
       expect(reminderQueue.add).not.toHaveBeenCalled();
+    });
+
+    it('should never throw: the edit it follows is already saved', async () => {
+      vi.mocked(db.query.reminders.findMany).mockRejectedValueOnce(new Error('db down'));
+      await expect(resync()).resolves.toBeUndefined();
+    });
+  });
+
+  // ─── Recurring items ────────────────────────────────────────────
+
+  // Regression: a reminder on a series fired for its first occurrence and never again.
+  describe('recurring items', () => {
+    const series = {
+      startAt: new Date('2026-04-06T10:00:00Z'), // a Monday
+      rrule: 'FREQ=WEEKLY',
+      timezone: 'UTC',
+      exDates: [new Date('2026-04-20T10:00:00Z')],
+    };
+    const anchor = { ...series, start: series.startAt };
+
+    beforeEach(() => {
+      vi.useFakeTimers({ now: new Date('2026-04-13T09:46:00Z') });
+      return () => vi.useRealTimers();
+    });
+
+    it('moves on to the next occurrence, skipping deleted ones', async () => {
+      const updateChain = mockUpdateChain();
+      const fired = makeReminderRow({ triggerAt: new Date('2026-04-13T09:45:00Z') });
+
+      await service.rollReminder(fired, anchor, new Date('2026-04-13T10:00:00Z'));
+
+      const triggerAt = new Date('2026-04-27T09:45:00Z');
+      expect(updateChain.set).toHaveBeenCalledWith({ triggerAt, sentAt: null });
+      expect(reminderQueue.add).toHaveBeenCalledWith(
+        'send-reminder',
+        expect.any(Object),
+        expect.objectContaining({ jobId: jobIdFor(triggerAt) }),
+      );
+    });
+
+    it('stays sent when the series is over', async () => {
+      mockUpdateChain();
+      await service.rollReminder(
+        makeReminderRow(),
+        { ...anchor, rrule: 'FREQ=WEEKLY;COUNT=2' },
+        new Date('2026-04-13T10:00:00Z'),
+      );
+      expect(db.update).not.toHaveBeenCalled();
+      expect(reminderQueue.add).not.toHaveBeenCalled();
+    });
+
+    it('starts from the next occurrence when added to a running series', async () => {
+      vi.mocked(db.query.events.findFirst).mockResolvedValue(series as never);
+      const insertChain = mockInsertChain([makeReminderRow()]);
+
+      await service.createReminder(TEST_USER_ID, {
+        itemType: 'event',
+        itemId: TEST_EVENT_ID,
+        minutesBefore: 10,
+        method: 'push',
+      });
+
+      expect(insertChain.values).toHaveBeenCalledWith(
+        expect.objectContaining({ triggerAt: new Date('2026-04-13T09:50:00Z') }),
+      );
+    });
+
+    it('re-arms reminders that lapsed while the server was down', async () => {
+      vi.mocked(db.query.reminders.findMany)
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([
+          makeReminderRow({ triggerAt: new Date('2026-04-06T09:45:00Z'), sentAt: new Date() }),
+        ] as never);
+      vi.mocked(db.query.events.findFirst).mockResolvedValue(series as never);
+      mockLapsedRecurringItems([{ userId: TEST_USER_ID, itemId: TEST_EVENT_ID }]);
+      const updateChain = mockUpdateChain();
+
+      await service.reEnqueueMissedReminders();
+
+      expect(updateChain.set).toHaveBeenCalledWith({
+        triggerAt: new Date('2026-04-27T09:45:00Z'),
+        sentAt: null,
+      });
     });
   });
 });

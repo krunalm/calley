@@ -1,7 +1,7 @@
+import { useNavigate } from '@tanstack/react-router';
 import { format } from 'date-fns';
-import { toZonedTime } from 'date-fns-tz';
 import { Calendar, CheckSquare, Clock, Search } from 'lucide-react';
-import { useCallback, useMemo, useState } from 'react';
+import { useState } from 'react';
 
 import {
   CommandDialog,
@@ -13,90 +13,74 @@ import {
   CommandSeparator,
 } from '@/components/ui/command';
 import { Skeleton } from '@/components/ui/Skeleton';
+import { useTaskActions } from '@/hooks/use-calendar-tasks';
+import { useDisplayPreferences } from '@/hooks/use-display-preferences';
 import { getRecentSearches, saveRecentSearch, useSearch } from '@/hooks/use-search';
 import { useUserTimezone } from '@/hooks/use-user-timezone';
+import { timePattern, toCalendarDate } from '@/lib/calendar-dates';
 import { useCalendarStore } from '@/stores/calendar-store';
 import { useUIStore } from '@/stores/ui-store';
 
+import type { TimeFormat } from '@/lib/calendar-dates';
 import type { Event, Task } from '@calley/shared';
 
-function formatEventDate(event: Event, timezone: string): string {
-  const start = toZonedTime(new Date(event.startAt), timezone);
-  if (event.isAllDay) {
-    return format(start, 'MMM d, yyyy');
-  }
-  return format(start, 'MMM d, yyyy h:mm a');
+function formatEventDate(event: Event, timezone: string, timeFormat: TimeFormat): string {
+  const pattern = event.isAllDay ? 'MMM d, yyyy' : `MMM d, yyyy ${timePattern(timeFormat)}`;
+  return format(toCalendarDate(event.startAt, timezone), pattern);
 }
 
 function formatTaskDate(task: Task, timezone: string): string {
   if (!task.dueAt) return 'No due date';
-  return format(toZonedTime(new Date(task.dueAt), timezone), 'MMM d, yyyy');
+  return format(toCalendarDate(task.dueAt, timezone), 'MMM d, yyyy');
 }
 
 export function SearchModal() {
-  const { searchOpen, toggleSearch } = useUIStore();
-  const { setDate, setView } = useCalendarStore();
+  const searchOpen = useUIStore((s) => s.searchOpen);
+  const toggleSearch = useUIStore((s) => s.toggleSearch);
+  const setDate = useCalendarStore((s) => s.setDate);
+  const setView = useCalendarStore((s) => s.setView);
+  const navigate = useNavigate();
+  const { openTask } = useTaskActions();
   const timezone = useUserTimezone();
+  const { timeFormat } = useDisplayPreferences();
   const [query, setQuery] = useState('');
-  const { data, isLoading, isFetching } = useSearch(query);
+  const { data, isLoading, isFetching, isError } = useSearch(query);
 
-  // Track when dialog was last opened to refresh recent searches.
-  // Adjusting state during render (rather than mutating a ref) keeps the
-  // component pure — see https://react.dev/reference/react/useState#storing-information-from-previous-renders
-  const [prevOpen, setPrevOpen] = useState(false);
-  const [openCount, setOpenCount] = useState(0);
-  if (searchOpen !== prevOpen) {
-    setPrevOpen(searchOpen);
+  // Start afresh each time it opens. Adjusting state during render keeps the component
+  // pure — see https://react.dev/reference/react/useState#storing-information-from-previous-renders
+  const [wasOpen, setWasOpen] = useState(false);
+  const [recentSearches, setRecentSearches] = useState<string[]>([]);
+  if (searchOpen !== wasOpen) {
+    setWasOpen(searchOpen);
     if (searchOpen) {
-      setOpenCount((count) => count + 1);
+      setQuery('');
+      setRecentSearches(getRecentSearches());
     }
   }
 
-  // Load recent searches — recomputed each time dialog opens
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const recentSearches = useMemo(() => getRecentSearches(), [openCount]);
+  const finish = () => {
+    saveRecentSearch(query.trim());
+    toggleSearch();
+  };
 
-  const handleOpenChange = useCallback(
-    (open: boolean) => {
-      if (!open) {
-        setQuery('');
-      }
-      toggleSearch();
-    },
-    [toggleSearch],
-  );
+  /** Show the day in the user's timezone, also when searching from another page. */
+  const showDay = (iso: string) => {
+    setDate(toCalendarDate(iso, timezone));
+    setView('day');
+    void navigate({ to: '/calendar' });
+  };
 
-  const handleSelectEvent = useCallback(
-    (event: Event) => {
-      const eventDate = new Date(event.startAt);
-      setDate(eventDate);
-      setView('day');
-      if (query.trim().length >= 2) {
-        saveRecentSearch(query.trim());
-      }
-      toggleSearch();
-    },
-    [setDate, setView, toggleSearch, query],
-  );
+  const handleSelectEvent = (event: Event) => {
+    finish();
+    showDay(event.startAt);
+  };
 
-  const handleSelectTask = useCallback(
-    (task: Task) => {
-      if (task.dueAt) {
-        const dueDate = new Date(task.dueAt);
-        setDate(dueDate);
-        setView('day');
-      }
-      if (query.trim().length >= 2) {
-        saveRecentSearch(query.trim());
-      }
-      toggleSearch();
-    },
-    [setDate, setView, toggleSearch, query],
-  );
-
-  const handleSelectRecent = useCallback((search: string) => {
-    setQuery(search);
-  }, []);
+  const handleSelectTask = (task: Task) => {
+    finish();
+    // There is no day to show for a task without a due date
+    if (task.dueAt) showDay(task.dueAt);
+    else openTask(task);
+  };
 
   const hasQuery = query.trim().length >= 2;
   const hasResults = data && (data.events.length > 0 || data.tasks.length > 0);
@@ -105,7 +89,14 @@ export function SearchModal() {
   const showRecent = !hasQuery && recentSearches.length > 0;
 
   return (
-    <CommandDialog open={searchOpen} onOpenChange={handleOpenChange}>
+    <CommandDialog
+      open={searchOpen}
+      onOpenChange={toggleSearch}
+      title="Search"
+      description="Search your events and tasks"
+      // The server has done the matching, in descriptions and locations too
+      shouldFilter={false}
+    >
       <CommandInput
         placeholder="Search events and tasks..."
         value={query}
@@ -127,7 +118,7 @@ export function SearchModal() {
               <CommandItem
                 key={search}
                 value={`recent:${search}`}
-                onSelect={() => handleSelectRecent(search)}
+                onSelect={() => setQuery(search)}
               >
                 <Clock className="mr-2 h-4 w-4 text-[var(--muted-foreground)]" />
                 <span>{search}</span>
@@ -143,6 +134,12 @@ export function SearchModal() {
             <Skeleton className="h-8 w-3/4" />
             <Skeleton className="h-8 w-1/2" />
           </div>
+        )}
+
+        {hasQuery && isError && !data && (
+          <p className="py-6 text-center text-sm text-[var(--muted-foreground)]" role="alert">
+            Search is not available right now. Please try again.
+          </p>
         )}
 
         {/* No results */}
@@ -169,7 +166,7 @@ export function SearchModal() {
                   )}
                   <span className="truncate">{event.title}</span>
                   <span className="ml-auto shrink-0 text-xs text-[var(--muted-foreground)]">
-                    {formatEventDate(event, timezone)}
+                    {formatEventDate(event, timezone, timeFormat)}
                   </span>
                 </div>
               </CommandItem>

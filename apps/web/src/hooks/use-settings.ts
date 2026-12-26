@@ -2,7 +2,15 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { formatInTimeZone } from 'date-fns-tz';
 import { toast } from 'sonner';
 
-import { apiClient, ApiError, isInvalidCredentials } from '@/lib/api-client';
+import {
+  apiClient,
+  ApiError,
+  isInvalidCredentials,
+  setSigningOut,
+  verifySession,
+} from '@/lib/api-client';
+import { clearDeviceData } from '@/lib/device-data';
+import { toastMutationError } from '@/lib/mutation-error';
 import { queryKeys } from '@/lib/query-keys';
 
 import type {
@@ -54,60 +62,35 @@ export function useUpdateProfile() {
 }
 
 export function useChangePassword() {
-  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (data: ChangePasswordInput) => apiClient.patch('/auth/me/password', data),
-    onMutate: async () => {
-      await queryClient.cancelQueries({ queryKey: queryKeys.user.me });
-      const previous = queryClient.getQueryData<User>(queryKeys.user.me);
-      return { previous };
-    },
     onSuccess: () => {
       toast.success('Password changed successfully');
     },
-    onError: (err, _vars, context) => {
-      if (context?.previous) {
-        queryClient.setQueryData(queryKeys.user.me, context.previous);
-      }
-      if (err instanceof ApiError && err.status === 429) return;
-      // An expired session is also a 401 here; only the code separates them,
-      // and that case redirects to login rather than blaming the password.
-      const message = isInvalidCredentials(err)
-        ? 'Current password is incorrect'
-        : 'Failed to change password';
-      toast.error(message);
-    },
-    onSettled: () => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.user.me });
+    onError: (err) => {
+      // An expired session is a 401 too, and redirects to login by itself
+      if (isInvalidCredentials(err)) toast.error('Current password is incorrect');
+      else toastMutationError(err, 'Failed to change password');
     },
   });
 }
 
 export function useDeleteAccount() {
-  const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (data: DeleteAccountInput) => apiClient.delete<void>('/auth/me', data),
-    onMutate: async () => {
-      await queryClient.cancelQueries({ queryKey: queryKeys.user.me });
-      const previous = queryClient.getQueryData<User>(queryKeys.user.me);
-      return { previous };
+    mutationFn: (data: DeleteAccountInput) => {
+      setSigningOut(true);
+      return apiClient.delete<void>('/auth/me', data);
     },
     onSuccess: () => {
+      clearDeviceData();
       window.location.href = '/login';
     },
-    onError: (err, _vars, context) => {
-      if (context?.previous) {
-        queryClient.setQueryData(queryKeys.user.me, context.previous);
-      }
-      if (err instanceof ApiError && err.status === 429) return;
-      const message =
-        err instanceof ApiError && err.status === 401
-          ? 'Password is incorrect'
-          : 'Failed to delete account';
-      toast.error(message);
-    },
-    onSettled: () => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.user.me });
+    onError: (err) => {
+      setSigningOut(false);
+      if (isInvalidCredentials(err)) toast.error('Password is incorrect');
+      else if (err instanceof ApiError && err.status === 401) void verifySession();
+      else if (err instanceof ApiError && err.status === 403) toast.error(err.error.message);
+      else toastMutationError(err, 'Failed to delete account');
     },
   });
 }

@@ -1,16 +1,17 @@
-import { and, count, eq, gt, gte, isNull, or } from 'drizzle-orm';
+import { and, count, eq, gt, gte, isNotNull, isNull, lt, or } from 'drizzle-orm';
 
 import { db } from '../db';
-import { events, reminders, tasks } from '../db/schema';
+import { eventExceptions, events, reminders, tasks } from '../db/schema';
 import { AppError } from '../lib/errors';
 import { logger } from '../lib/logger';
-import { reminderQueue } from '../lib/queue';
+import { reminderQueue, withQueueTimeout } from '../lib/queue';
+import { recurrenceService } from './recurrence.service';
 
 import type { CreateReminderInput, ListRemindersQuery } from '@calley/shared';
 
 // ─── Types ──────────────────────────────────────────────────────────
 
-interface ReminderRow {
+export interface ReminderRow {
   id: string;
   userId: string;
   itemType: string;
@@ -20,6 +21,19 @@ interface ReminderRow {
   triggerAt: Date;
   sentAt: Date | null;
   createdAt: Date;
+}
+
+/** A transaction handle, or the pool itself. */
+type Executor = Pick<typeof db, 'insert' | 'select'>;
+
+type ItemType = 'event' | 'task';
+
+/** When an item happens: once at `start`, or repeatedly if it has a rule. */
+export interface ReminderAnchor {
+  start: Date;
+  rrule: string | null;
+  timezone: string | null;
+  exDates: Date[] | null;
 }
 
 interface ReminderResponse {
@@ -64,16 +78,139 @@ const REENQUEUE_PAGE_SIZE = 500;
  */
 const MAX_REMINDERS_PER_ITEM = 10;
 
+const MINUTE_MS = 60 * 1000;
+
 // ─── Service ────────────────────────────────────────────────────────
 
 export class ReminderService {
+  /**
+   * When a reminder should next fire: `minutesBefore` ahead of the item, or — for a
+   * recurring item — ahead of its next occurrence still far enough away. Null when
+   * a series has no such occurrence left.
+   *
+   * A recurring item keeps a single reminder row that rolls from one occurrence to
+   * the next (see `rollReminder`), so nothing has to be materialised per occurrence.
+   */
+  async nextTrigger(
+    itemType: ItemType,
+    itemId: string,
+    anchor: ReminderAnchor,
+    minutesBefore: number,
+    after: Date = new Date(Date.now() + minutesBefore * MINUTE_MS),
+  ): Promise<Date | null> {
+    if (!anchor.rrule) return new Date(anchor.start.getTime() - minutesBefore * MINUTE_MS);
+
+    const next = await this.nextOccurrence(itemType, itemId, anchor, after);
+    return next && new Date(next.start.getTime() - minutesBefore * MINUTE_MS);
+  }
+
+  /** The next occurrence of a recurring item, with per-occurrence edits applied. */
+  async nextOccurrence(itemType: ItemType, itemId: string, anchor: ReminderAnchor, after: Date) {
+    // Edited task occurrences are rows of their own and already excluded from the
+    // parent; edited event occurrences live in event_exceptions.
+    const exceptions =
+      itemType === 'event'
+        ? await db.query.eventExceptions.findMany({
+            where: and(
+              eq(eventExceptions.recurringEventId, itemId),
+              isNull(eventExceptions.deletedAt),
+            ),
+          })
+        : [];
+
+    return recurrenceService.nextOccurrence(
+      { ...anchor, rrule: anchor.rrule! },
+      exceptions.map((e) => ({
+        ...e,
+        originalDate: e.originalDate.toISOString(),
+        createdAt: e.createdAt.toISOString(),
+        updatedAt: e.updatedAt.toISOString(),
+      })),
+      after,
+    );
+  }
+
+  /**
+   * Insert the reminder chosen while creating an event or task. Runs inside the
+   * caller's transaction; call `scheduleReminder` with the result after commit.
+   */
+  async insertInlineReminder(
+    tx: Executor,
+    userId: string,
+    itemType: ItemType,
+    itemId: string,
+    anchor: ReminderAnchor,
+    reminder: { minutesBefore: number; method: string },
+  ): Promise<ReminderRow> {
+    const next = await this.nextTrigger(itemType, itemId, anchor, reminder.minutesBefore);
+    const [created] = await tx
+      .insert(reminders)
+      .values({
+        userId,
+        itemType,
+        itemId,
+        ...reminder,
+        triggerAt: next ?? new Date(anchor.start.getTime() - reminder.minutesBefore * MINUTE_MS),
+        // A series that is already over has nothing left to remind about.
+        sentAt: next ? null : new Date(),
+      })
+      .returning();
+    return created as ReminderRow;
+  }
+
+  /** Queue a stored reminder, tolerating an unavailable queue. */
+  async scheduleReminder(reminder: ReminderRow): Promise<void> {
+    if (reminder.sentAt) return;
+    try {
+      await this.enqueueReminderJob(reminder);
+    } catch (err) {
+      logger.warn({ err, reminderId: reminder.id }, 'Failed to enqueue reminder job');
+    }
+  }
+
+  /**
+   * Give `toId` the same reminders as `fromId`, for a series being split or an
+   * occurrence becoming its own task. Runs inside the caller's transaction; call
+   * `resyncItemReminders` for the new item after commit to set and queue the times.
+   */
+  async copyReminders(
+    tx: Executor,
+    userId: string,
+    itemType: ItemType,
+    fromId: string,
+    toId: string,
+    start: Date,
+  ): Promise<void> {
+    const source = await tx
+      .select({ minutesBefore: reminders.minutesBefore, method: reminders.method })
+      .from(reminders)
+      .where(
+        and(
+          eq(reminders.userId, userId),
+          eq(reminders.itemType, itemType),
+          eq(reminders.itemId, fromId),
+        ),
+      );
+    if (source.length === 0) return;
+
+    await tx.insert(reminders).values(
+      source.map((r) => ({
+        ...r,
+        userId,
+        itemType,
+        itemId: toId,
+        triggerAt: new Date(start.getTime() - r.minutesBefore * MINUTE_MS),
+      })),
+    );
+  }
+
   /**
    * Create a reminder for an event or task.
    * Computes triggerAt, inserts the reminder record, and enqueues a BullMQ delayed job.
    */
   async createReminder(userId: string, data: CreateReminderInput): Promise<ReminderResponse> {
-    // 1. Resolve the parent item's reference time (startAt for events, dueAt for tasks)
-    const referenceTime = await this.getItemReferenceTime(userId, data.itemType, data.itemId);
+    // 1. Resolve what the reminder is relative to (also the ownership check)
+    const anchor = await this.requireAnchor(userId, data.itemType, data.itemId);
 
     // 2. Cap how many reminders one item can carry
     const [{ value: existingCount }] = await db
@@ -96,7 +233,15 @@ export class ReminderService {
     }
 
     // 3. Compute triggerAt
-    const triggerAt = new Date(referenceTime.getTime() - data.minutesBefore * 60 * 1000);
+    const triggerAt = await this.nextTrigger(
+      data.itemType,
+      data.itemId,
+      anchor,
+      data.minutesBefore,
+    );
+    if (!triggerAt) {
+      throw new AppError(422, 'VALIDATION_ERROR', 'This series has no upcoming occurrences');
+    }
 
     // 4. Insert reminder record
     const [reminder] = await db
@@ -154,7 +299,7 @@ export class ReminderService {
     }
 
     // Remove the BullMQ job (use reminder ID as job ID)
-    await this.removeReminderJob(reminderId);
+    await this.removeReminderJob(reminder as ReminderRow);
 
     // Delete the reminder record
     await db
@@ -169,7 +314,7 @@ export class ReminderService {
    */
   async listReminders(userId: string, query: ListRemindersQuery): Promise<ReminderResponse[]> {
     // Verify the parent item exists and belongs to the user
-    await this.getItemReferenceTime(userId, query.itemType, query.itemId);
+    await this.requireAnchor(userId, query.itemType, query.itemId, false);
 
     const result = await db.query.reminders.findMany({
       where: and(
@@ -184,76 +329,77 @@ export class ReminderService {
   }
 
   /**
-   * Re-synchronise an item's pending reminders after its reference time moved.
+   * Re-synchronise an item's reminders after anything that decides when it happens
+   * changed: its time, its rule, or which of its occurrences exist.
    *
-   * `triggerAt` is derived state — SPECS §6.7 defines it as
-   * `item start/due - minutesBefore` — so rescheduling an event or task has to
-   * recompute it and re-arm the delayed job. Without this the reminder keeps
-   * firing at the old absolute time while the notification itself is rendered
-   * from the item's new time.
-   *
-   * Reminders that have already been sent are left untouched. Passing a null
-   * reference time (a task that lost its due date) cancels the queued job and
-   * leaves the record in place.
+   * `triggerAt` is derived state (SPECS §6.7), so it is recomputed here from the
+   * stored item. One-off items keep reminders that were already sent; a recurring
+   * item's reminders are re-armed whenever it has another occurrence coming up. An
+   * item that was deleted or lost its due date has its jobs cancelled and its
+   * records left in place.
    *
    * The database write is the durable part and happens first; queue failures are
    * logged and swallowed, since `reEnqueueMissedReminders` re-arms from the
-   * stored `triggerAt` on the next startup.
+   * stored `triggerAt` on the next startup. This never throws: the edit it
+   * follows has already been committed.
    */
-  async resyncItemReminders(
-    userId: string,
-    itemType: 'event' | 'task',
-    itemId: string,
-    referenceTime: Date | null,
-  ): Promise<void> {
-    const pending = await db.query.reminders.findMany({
-      where: and(
-        eq(reminders.userId, userId),
-        eq(reminders.itemType, itemType),
-        eq(reminders.itemId, itemId),
-        isNull(reminders.sentAt),
-      ),
-    });
+  async resyncItemReminders(userId: string, itemType: ItemType, itemId: string): Promise<void> {
+    try {
+      const rows = (await db.query.reminders.findMany({
+        where: and(
+          eq(reminders.userId, userId),
+          eq(reminders.itemType, itemType),
+          eq(reminders.itemId, itemId),
+        ),
+      })) as ReminderRow[];
+      if (rows.length === 0) return;
 
-    if (pending.length === 0) return;
+      const anchor = await this.findAnchor(userId, itemType, itemId);
 
-    for (const row of pending) {
-      const reminder = row as ReminderRow;
+      for (const reminder of rows) {
+        if (reminder.sentAt && !anchor?.rrule) continue;
 
-      if (!referenceTime) {
-        await this.removeReminderJob(reminder.id);
-        continue;
+        const triggerAt = anchor
+          ? await this.nextTrigger(itemType, itemId, anchor, reminder.minutesBefore)
+          : null;
+        if (!triggerAt) {
+          await this.removeReminderJob(reminder);
+          continue;
+        }
+        if (!reminder.sentAt && triggerAt.getTime() === reminder.triggerAt.getTime()) continue;
+
+        await this.rearm(reminder, triggerAt);
       }
-
-      const triggerAt = new Date(referenceTime.getTime() - reminder.minutesBefore * 60 * 1000);
-      if (triggerAt.getTime() === reminder.triggerAt.getTime()) continue;
-
-      await db.update(reminders).set({ triggerAt }).where(eq(reminders.id, reminder.id));
-
-      // BullMQ ignores `add` for an existing jobId, so the stale job has to go
-      // before the new delay can take effect. If removal failed, adding would be
-      // a silent no-op that leaves the old trigger time armed — report it
-      // instead of pretending the reminder was re-armed.
-      const removed = await this.removeReminderJob(reminder.id);
-      if (!removed) {
-        logger.error(
-          { reminderId: reminder.id, itemType, itemId, triggerAt },
-          'Could not clear the previous reminder job; the queue still holds the old trigger time',
-        );
-        continue;
-      }
-
-      try {
-        await this.enqueueReminderJob({ ...reminder, triggerAt });
-      } catch (err) {
-        logger.warn({ err, reminderId: reminder.id }, 'Failed to re-enqueue rescheduled reminder');
-      }
+    } catch (err) {
+      logger.error({ err, itemType, itemId }, 'Failed to resync reminders');
     }
+  }
 
-    logger.info(
-      { userId, itemType, itemId, count: pending.length },
-      'Reminders resynced after item reschedule',
+  /**
+   * Advance a recurring item's reminder past the occurrence that started at
+   * `occurredAt`. When the series has no more occurrences the row stays sent.
+   */
+  async rollReminder(reminder: ReminderRow, anchor: ReminderAnchor, occurredAt: Date) {
+    const earliest = Date.now() + reminder.minutesBefore * MINUTE_MS;
+    const next = await this.nextTrigger(
+      reminder.itemType as ItemType,
+      reminder.itemId,
+      anchor,
+      reminder.minutesBefore,
+      new Date(Math.max(earliest, occurredAt.getTime())),
     );
+    if (next) await this.rearm(reminder, next);
+  }
+
+  private async rearm(reminder: ReminderRow, triggerAt: Date): Promise<void> {
+    await db
+      .update(reminders)
+      .set({ triggerAt, sentAt: null })
+      .where(and(eq(reminders.id, reminder.id), eq(reminders.userId, reminder.userId)));
+    // Best effort: a job left behind for the old time finds the reminder not yet
+    // due and does nothing (see processReminderJob).
+    await this.removeReminderJob(reminder);
+    await this.scheduleReminder({ ...reminder, triggerAt, sentAt: null });
   }
 
   /**
@@ -261,6 +407,9 @@ export class ReminderService {
    * Finds reminders where sentAt IS NULL and triggerAt >= (now - 5 minutes).
    * Reminders with triggerAt in the past (within the 5-min grace window) get
    * delay=0 so they process immediately.
+   *
+   * Reminders of recurring items that lapsed for longer than that are moved on to
+   * their next occurrence instead of being lost.
    */
   async reEnqueueMissedReminders(): Promise<void> {
     const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000);
@@ -308,103 +457,138 @@ export class ReminderService {
       cursor = { triggerAt: last.triggerAt, id: last.id };
     }
 
-    if (total === 0) {
-      logger.info('No missed reminders to re-enqueue');
-      return;
-    }
+    logger.info({ total, enqueued }, 'Re-enqueued pending reminders');
 
-    logger.info({ total, enqueued }, 'Re-enqueued missed reminders');
+    await this.rearmLapsedRecurringReminders(fiveMinutesAgo);
+  }
+
+  /**
+   * Re-arm reminders of recurring items whose trigger time is in the past: the
+   * server was down when they were due, or they were sent before reminders
+   * followed a series past its first occurrence.
+   */
+  private async rearmLapsedRecurringReminders(before: Date): Promise<void> {
+    for (const [itemType, table] of [
+      ['event', events],
+      ['task', tasks],
+    ] as const) {
+      let cursor = '';
+      for (;;) {
+        const page = await db
+          .selectDistinct({ userId: reminders.userId, itemId: reminders.itemId })
+          .from(reminders)
+          .innerJoin(table, eq(reminders.itemId, table.id))
+          .where(
+            and(
+              eq(reminders.itemType, itemType),
+              lt(reminders.triggerAt, before),
+              isNotNull(table.rrule),
+              isNull(table.deletedAt),
+              gt(reminders.itemId, cursor),
+            ),
+          )
+          .orderBy(reminders.itemId)
+          .limit(REENQUEUE_PAGE_SIZE);
+
+        for (const { userId, itemId } of page) {
+          await this.resyncItemReminders(userId, itemType, itemId);
+        }
+        if (page.length < REENQUEUE_PAGE_SIZE) break;
+        cursor = page[page.length - 1].itemId;
+      }
+    }
   }
 
   // ─── Private Helpers ────────────────────────────────────────────────
 
   /**
-   * Resolve the reference time for a parent event or task.
-   * For events: startAt. For tasks: dueAt (must exist).
-   * Also serves as the ownership check for the parent item.
+   * Load what an item's reminders are relative to. Null when the item is missing,
+   * deleted, or a task without a due date.
    */
-  private async getItemReferenceTime(
+  private async findAnchor(
     userId: string,
     itemType: string,
     itemId: string,
-  ): Promise<Date> {
+  ): Promise<ReminderAnchor | null> {
     if (itemType === 'event') {
       const event = await db.query.events.findFirst({
         where: and(eq(events.id, itemId), eq(events.userId, userId), isNull(events.deletedAt)),
-        columns: { startAt: true },
+        columns: { startAt: true, rrule: true, timezone: true, exDates: true },
       });
-      if (!event) {
-        throw new AppError(404, 'NOT_FOUND', 'Event not found');
-      }
-      return event.startAt;
+      return event ? { ...event, start: event.startAt } : null;
     }
 
-    if (itemType === 'task') {
-      const task = await db.query.tasks.findFirst({
-        where: and(eq(tasks.id, itemId), eq(tasks.userId, userId), isNull(tasks.deletedAt)),
-        columns: { dueAt: true },
-      });
-      if (!task) {
-        throw new AppError(404, 'NOT_FOUND', 'Task not found');
-      }
-      if (!task.dueAt) {
-        throw new AppError(
-          422,
-          'VALIDATION_ERROR',
-          'Cannot create reminder for a task without a due date',
-        );
-      }
-      return task.dueAt;
-    }
-
-    throw new AppError(400, 'VALIDATION_ERROR', `Invalid item type: ${itemType}`);
+    const task = await db.query.tasks.findFirst({
+      where: and(eq(tasks.id, itemId), eq(tasks.userId, userId), isNull(tasks.deletedAt)),
+      columns: { dueAt: true, rrule: true, timezone: true, exDates: true },
+    });
+    return task?.dueAt ? { ...task, start: task.dueAt } : null;
   }
 
   /**
-   * Remove a reminder's BullMQ job.
-   *
-   * Returns whether the queue is now known to be free of a job under this id.
-   * Callers that intend to re-arm the reminder must check it: the job id is the
-   * reminder id, and BullMQ ignores `add` for an id that still exists, so
-   * re-adding after a failed removal would silently leave the old schedule in
-   * place. Failures are logged rather than propagated — the caller decides
-   * whether they are fatal.
+   * As `findAnchor`, but throws when the item does not exist for this user or (by
+   * default) has no time to be reminded of. Doubles as the ownership check.
    */
-  private async removeReminderJob(reminderId: string): Promise<boolean> {
+  private async requireAnchor(
+    userId: string,
+    itemType: string,
+    itemId: string,
+    needsTime = true,
+  ): Promise<ReminderAnchor> {
+    const anchor = await this.findAnchor(userId, itemType, itemId);
+    if (anchor) return anchor;
+
+    if (itemType === 'event') throw new AppError(404, 'NOT_FOUND', 'Event not found');
+
+    const task = await db.query.tasks.findFirst({
+      where: and(eq(tasks.id, itemId), eq(tasks.userId, userId), isNull(tasks.deletedAt)),
+      columns: { id: true },
+    });
+    if (!task) throw new AppError(404, 'NOT_FOUND', 'Task not found');
+    if (needsTime) {
+      throw new AppError(
+        422,
+        'VALIDATION_ERROR',
+        'Cannot create reminder for a task without a due date',
+      );
+    }
+    return { start: new Date(0), rrule: null, timezone: null, exDates: null };
+  }
+
+  /** The queue's id for one firing of a reminder. */
+  private jobId(reminder: ReminderRow): string {
+    // Includes the time because BullMQ ignores `add` for an id it already holds —
+    // even a finished one — and a recurring reminder fires many times.
+    return `${reminder.id}-${reminder.triggerAt.getTime()}`;
+  }
+
+  /** Remove a reminder's queued job. Failures are logged, not propagated. */
+  private async removeReminderJob(reminder: ReminderRow): Promise<void> {
     try {
-      const job = await reminderQueue.getJob(reminderId);
-      if (job) {
-        await job.remove();
-      }
-      return true;
+      const job = await withQueueTimeout(reminderQueue.getJob(this.jobId(reminder)));
+      if (job) await withQueueTimeout(job.remove());
     } catch (err) {
-      logger.warn({ err, reminderId }, 'Failed to remove BullMQ job for reminder');
-      return false;
+      logger.warn({ err, reminderId: reminder.id }, 'Failed to remove BullMQ job for reminder');
     }
   }
 
-  /**
-   * Enqueue a BullMQ delayed job for a reminder.
-   * Uses the reminder's database ID as the BullMQ job ID for easy cancellation.
-   */
+  /** Enqueue a BullMQ delayed job for a reminder's next firing. */
   private async enqueueReminderJob(reminder: ReminderRow): Promise<void> {
-    const now = Date.now();
-    const triggerMs = reminder.triggerAt.getTime();
-    const delay = Math.max(0, triggerMs - now);
-
-    await reminderQueue.add(
-      'send-reminder',
-      {
-        reminderId: reminder.id,
-        userId: reminder.userId,
-        itemType: reminder.itemType,
-        itemId: reminder.itemId,
-        method: reminder.method,
-      },
-      {
-        jobId: reminder.id,
-        delay,
-      },
+    await withQueueTimeout(
+      reminderQueue.add(
+        'send-reminder',
+        {
+          reminderId: reminder.id,
+          userId: reminder.userId,
+          itemType: reminder.itemType,
+          itemId: reminder.itemId,
+          method: reminder.method,
+        },
+        {
+          jobId: this.jobId(reminder),
+          delay: Math.max(0, reminder.triggerAt.getTime() - Date.now()),
+        },
+      ),
     );
   }
 }

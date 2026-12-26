@@ -25,7 +25,7 @@ export const TaskFilter = memo(function TaskFilter({
     <div className="flex items-center gap-2 px-3 pb-2">
       {/* Priority filter */}
       <Select value={priorityFilter} onValueChange={onPriorityFilterChange}>
-        <SelectTrigger className="h-7 w-auto min-w-[100px] text-xs">
+        <SelectTrigger className="h-7 w-auto min-w-[100px] text-xs" aria-label="Filter by priority">
           <SelectValue placeholder="Priority" />
         </SelectTrigger>
         <SelectContent>

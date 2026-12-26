@@ -74,6 +74,27 @@ export const cleanupQueue = new Queue(QUEUE_NAMES.CLEANUP, {
   },
 });
 
+/**
+ * Bound a queue operation.
+ *
+ * While Redis is unreachable BullMQ buffers commands and their promises stay
+ * pending for as long as the outage lasts, so an awaited `add` would hang the HTTP
+ * request that caused it. The buffered command still runs once Redis is back.
+ */
+export async function withQueueTimeout<T>(operation: Promise<T>, timeoutMs = 2000): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Job queue did not respond')), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // ─── Worker Registry (for graceful shutdown) ───────────────────────
 
 const workers: Worker[] = [];
@@ -82,16 +103,21 @@ export function registerWorker(worker: Worker): void {
   workers.push(worker);
 }
 
+/** Leaves room for the rest of the shutdown inside its 30 s limit. */
+const CLOSE_TIMEOUT_MS = 10_000;
+
 // ─── Lifecycle ─────────────────────────────────────────────────────
 
 export async function closeQueues(): Promise<void> {
   logger.info('Closing BullMQ workers and queues...');
 
-  // Close workers first (stop processing)
-  await Promise.all(workers.map((w) => w.close()));
-
-  // Then close queues
-  await Promise.all([reminderQueue.close(), cleanupQueue.close()]);
+  // Workers first, so jobs in progress can finish. Bounded: with Redis down, close()
+  // waits for a connection that is not coming and holds up the exit.
+  await withQueueTimeout(Promise.all(workers.map((w) => w.close())), CLOSE_TIMEOUT_MS);
+  await withQueueTimeout(
+    Promise.all([reminderQueue.close(), cleanupQueue.close()]),
+    CLOSE_TIMEOUT_MS,
+  );
 
   logger.info('BullMQ shutdown complete');
 }

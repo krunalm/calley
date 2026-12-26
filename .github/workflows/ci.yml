@@ -1,13 +1,15 @@
 name: CI
 
 on:
+  # Pushes to main run this through deploy-production.yml, which waits for the result.
+  workflow_call:
   push:
-    branches: [main, staging]
+    branches: [staging]
   pull_request:
     branches: [main, staging]
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -262,15 +264,23 @@ jobs:
           docker build -f apps/api/Dockerfile -t calley-api:ci .
           docker build -f apps/web/Dockerfile -t calley-web:ci .
 
+      - name: Migrate an empty database with the self-hosted image
+        env:
+          PGPASSWORD: testpassword
+        run: |
+          psql -h localhost -U calley calley_test -c 'CREATE DATABASE calley_image'
+          docker run --rm --network host \
+            -e DATABASE_URL=postgresql://calley:testpassword@localhost:5432/calley_image \
+            calley-api:ci node apps/api/dist/migrate.js
+
       - name: Check production API readiness
         env:
-          SESSION_SECRET: ci-only-session-secret-for-readiness-check
           CORS_ORIGIN: https://calley.example
           FRONTEND_URL: https://calley.example
           COOKIE_DOMAIN: calley.example
         run: |
           docker run --detach --name calley-api-ci --network host \
-            -e DATABASE_URL -e REDIS_URL -e SESSION_SECRET -e CORS_ORIGIN \
+            -e DATABASE_URL -e REDIS_URL -e CORS_ORIGIN \
             -e FRONTEND_URL -e COOKIE_DOMAIN calley-api:ci
           trap 'docker logs calley-api-ci; docker rm -f calley-api-ci' EXIT
           curl --fail --retry 15 --retry-connrefused --retry-delay 1 --max-time 3 \
@@ -307,7 +317,6 @@ jobs:
       DATABASE_URL: postgresql://calley:testpassword@localhost:5432/calley_test
       REDIS_URL: redis://localhost:6379
       NODE_ENV: test
-      SESSION_SECRET: e2e-test-session-secret-00000000000000000000
       CORS_ORIGIN: http://localhost:5173
       COOKIE_DOMAIN: localhost
       RATE_LIMIT_ENABLED: 'false'

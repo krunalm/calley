@@ -32,7 +32,7 @@ selects Chromium on its own, so this only affects local invocations.
 
 Playwright starts the API and web dev servers itself and reuses them if they
 are already running. Both need the usual environment (`DATABASE_URL`,
-`REDIS_URL`, `SESSION_SECRET`, …) exported in the shell, plus:
+`REDIS_URL`, …) exported in the shell, plus:
 
 ```bash
 export RATE_LIMIT_ENABLED=false   # signup is capped at 3/hour otherwise

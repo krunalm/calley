@@ -160,6 +160,9 @@ export const events = pgTable(
 
     // Recurrence (parent event)
     rrule: text('rrule'),
+    // The IANA zone the series repeats in, so "9 am every Monday" stays 9 am and
+    // stays Monday across DST. Null on one-off events, which are plain instants.
+    timezone: varchar('timezone', { length: 100 }),
     exDates: timestamp('ex_dates', { withTimezone: true, mode: 'date' }).array().default([]),
 
     // Recurrence (exception instance)
@@ -240,6 +243,7 @@ export const tasks = pgTable(
 
     // Recurrence
     rrule: text('rrule'),
+    timezone: varchar('timezone', { length: 100 }),
     exDates: timestamp('ex_dates', { withTimezone: true, mode: 'date' }).array().default([]),
     recurringTaskId: varchar('recurring_task_id', { length: 128 }),
     originalDate: timestamp('original_date', { withTimezone: true }),

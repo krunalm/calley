@@ -50,41 +50,18 @@ vi.mock('../../lib/sanitize', () => ({
 vi.mock('../reminder.service', () => ({
   reminderService: {
     resyncItemReminders: vi.fn().mockResolvedValue(undefined),
+    insertInlineReminder: vi.fn().mockResolvedValue({ id: 'reminder' }),
+    scheduleReminder: vi.fn().mockResolvedValue(undefined),
+    copyReminders: vi.fn().mockResolvedValue(undefined),
   },
 }));
-
-// Mock recurrence service
-vi.mock('../recurrence.service', () => {
-  const terminateSeriesAt = (rrule: string, splitDate: Date) => {
-    const untilDate = new Date(splitDate.getTime() - 1);
-    const untilStr = untilDate
-      .toISOString()
-      .replace(/[-:]/g, '')
-      .replace(/\.\d{3}/, '');
-    let updated = rrule;
-    updated = updated.replace(/;?(UNTIL|COUNT)=[^;]*/g, '');
-    updated += `;UNTIL=${untilStr}`;
-    return updated;
-  };
-  return {
-    recurrenceService: {
-      expandRecurringEvents: vi.fn((events: unknown[]) => events),
-      validateRrule: vi.fn(),
-      terminateSeriesAt: vi.fn(terminateSeriesAt),
-      splitSeriesAt: vi.fn((rrule: string, _dtstart: Date, splitDate: Date) => ({
-        head: terminateSeriesAt(rrule, splitDate),
-        tail: rrule,
-      })),
-    },
-  };
-});
 
 import { db } from '../../db';
 import { AppError } from '../../lib/errors';
 import { sanitizeHtml } from '../../lib/sanitize';
 import { EventService } from '../event.service';
-import { recurrenceService } from '../recurrence.service';
 import { reminderService } from '../reminder.service';
+import { mockTransactions } from './fake-tx';
 
 // ─── Test Fixtures ──────────────────────────────────────────────────
 
@@ -171,6 +148,9 @@ describe('EventService', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockTransactions(db, () => vi.mocked(db.query.events.findFirst)() as Promise<unknown>);
+    vi.mocked(db.query.eventExceptions.findFirst).mockResolvedValue(undefined);
+    vi.mocked(db.query.eventExceptions.findMany).mockResolvedValue([]);
     service = new EventService();
   });
 
@@ -291,8 +271,7 @@ describe('EventService', () => {
         makeCategory(),
       );
 
-      // tx.insert is called twice inside the transaction: event + reminder
-      const tx = mockTransactionForInsert([eventRow]);
+      mockTransactionForInsert([eventRow]);
 
       await service.createEvent(TEST_USER_ID, {
         title: 'Test Event',
@@ -304,18 +283,21 @@ describe('EventService', () => {
         reminder: { minutesBefore: 15, method: 'push' },
       });
 
-      // tx.insert called twice inside the transaction: once for event, once for reminder
-      expect(db.transaction).toHaveBeenCalled();
-      expect(tx.insert).toHaveBeenCalledTimes(2);
+      expect(reminderService.insertInlineReminder).toHaveBeenCalledWith(
+        expect.anything(),
+        TEST_USER_ID,
+        'event',
+        TEST_EVENT_ID,
+        expect.objectContaining({ start: eventRow.startAt, rrule: null }),
+        { minutesBefore: 15, method: 'push' },
+      );
+      expect(reminderService.scheduleReminder).toHaveBeenCalled();
     });
 
     it('should reject invalid RRULE', async () => {
       (db.query.calendarCategories.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(
         makeCategory(),
       );
-      (recurrenceService.validateRrule as ReturnType<typeof vi.fn>).mockImplementation(() => {
-        throw new AppError(422, 'INVALID_RRULE', 'Invalid recurrence rule: missing FREQ');
-      });
 
       await expect(
         service.createEvent(TEST_USER_ID, {
@@ -338,7 +320,6 @@ describe('EventService', () => {
       (db.query.calendarCategories.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(
         makeCategory(),
       );
-      (recurrenceService.validateRrule as ReturnType<typeof vi.fn>).mockImplementation(() => {});
       mockTransactionForInsert([eventRow]);
 
       const result = await service.createEvent(TEST_USER_ID, {
@@ -414,7 +395,6 @@ describe('EventService', () => {
         TEST_USER_ID,
         'event',
         TEST_EVENT_ID,
-        new Date('2026-03-15T18:00:00Z'),
       );
     });
 
@@ -508,19 +488,7 @@ describe('EventService', () => {
         updatedAt: new Date(),
         deletedAt: null,
       };
-      (db.transaction as ReturnType<typeof vi.fn>).mockImplementation(async (fn) => {
-        const tx = {
-          update: vi.fn().mockReturnValue({
-            set: vi.fn().mockReturnThis(),
-            where: vi.fn().mockResolvedValue([]),
-          }),
-          insert: vi.fn().mockReturnValue({
-            values: vi.fn().mockReturnThis(),
-            returning: vi.fn().mockResolvedValue([exceptionRow]),
-          }),
-        };
-        return fn(tx);
-      });
+      mockInsertChain([exceptionRow]);
 
       await expect(
         service.updateEvent(
@@ -625,22 +593,7 @@ describe('EventService', () => {
       };
       (db.query.events.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(recurringEvent);
 
-      // Mock transaction
-      (db.transaction as ReturnType<typeof vi.fn>).mockImplementation(async (fn) => {
-        const txUpdateChain = {
-          set: vi.fn().mockReturnThis(),
-          where: vi.fn().mockResolvedValue([]),
-        };
-        const txInsertChain = {
-          values: vi.fn().mockReturnThis(),
-          returning: vi.fn().mockResolvedValue([exceptionOverrideRow]),
-        };
-        const tx = {
-          update: vi.fn().mockReturnValue(txUpdateChain),
-          insert: vi.fn().mockReturnValue(txInsertChain),
-        };
-        return fn(tx);
-      });
+      const insertChain = mockInsertChain([exceptionOverrideRow]);
 
       const result = await service.updateEvent(
         TEST_USER_ID,
@@ -650,6 +603,12 @@ describe('EventService', () => {
         '2026-03-20T10:00:00Z',
       );
 
+      expect(insertChain.values).toHaveBeenCalledWith(
+        expect.objectContaining({
+          originalDate: new Date('2026-03-20T10:00:00Z'),
+          overrides: { title: 'Exception Title' },
+        }),
+      );
       expect(result.id).toBe('exception1234567890123456');
       expect(result.recurringEventId).toBe(TEST_EVENT_ID);
       expect((result as { overrides: Record<string, unknown> }).overrides).toEqual({
@@ -664,24 +623,8 @@ describe('EventService', () => {
       const recurringEvent = makeEventRow({ rrule: 'FREQ=DAILY' }); // 10:00 → 11:00, 1h
       (db.query.events.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(recurringEvent);
 
-      let insertedValues: Record<string, unknown> = {};
-      (db.transaction as ReturnType<typeof vi.fn>).mockImplementation(async (fn) => {
-        const tx = {
-          update: vi.fn().mockReturnValue({
-            set: vi.fn().mockReturnThis(),
-            where: vi.fn().mockResolvedValue([]),
-          }),
-          insert: vi.fn().mockReturnValue({
-            values: vi.fn((v: Record<string, unknown>) => {
-              insertedValues = v;
-              return {
-                returning: vi.fn().mockResolvedValue([makeEventRow({ rrule: 'FREQ=DAILY' })]),
-              };
-            }),
-          }),
-        };
-        return fn(tx);
-      });
+      mockUpdateChain([]);
+      const insertChain = mockInsertChain([makeEventRow({ rrule: 'FREQ=DAILY' })]);
 
       await service.updateEvent(
         TEST_USER_ID,
@@ -691,9 +634,13 @@ describe('EventService', () => {
         '2026-03-20T10:00:00.000Z',
       );
 
-      expect(insertedValues.startAt).toEqual(new Date('2026-03-20T15:00:00Z'));
-      // 1h after the new start — not splitDate + 1h, which would be 11:00.
-      expect(insertedValues.endAt).toEqual(new Date('2026-03-20T16:00:00Z'));
+      expect(insertChain.values).toHaveBeenCalledWith(
+        expect.objectContaining({
+          startAt: new Date('2026-03-20T15:00:00Z'),
+          // 1h after the new start — not splitDate + 1h, which would be 11:00.
+          endAt: new Date('2026-03-20T16:00:00Z'),
+        }),
+      );
     });
 
     it('should require instanceDate when scope is "following"', async () => {
@@ -910,7 +857,8 @@ describe('EventService', () => {
 
       const ics = await service.exportIcs(TEST_USER_ID, TEST_EVENT_ID);
 
-      expect(ics).toContain('EXDATE:');
+      // In the series' timezone, matching how DTSTART is written.
+      expect(ics).toMatch(/EXDATE(;TZID=Asia\/Tokyo)?:/);
     });
 
     it('should include location and description when present', async () => {
@@ -1019,9 +967,6 @@ describe('EventService', () => {
       (db.query.calendarCategories.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(
         makeCategory(),
       );
-      (recurrenceService.validateRrule as ReturnType<typeof vi.fn>).mockImplementation(() => {
-        throw new AppError(422, 'INVALID_RRULE', 'Invalid recurrence rule: missing FREQ');
-      });
 
       await expect(
         service.createEvent(TEST_USER_ID, {
@@ -1043,9 +988,6 @@ describe('EventService', () => {
       (db.query.calendarCategories.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(
         makeCategory(),
       );
-      (recurrenceService.validateRrule as ReturnType<typeof vi.fn>).mockImplementation(() => {
-        throw new AppError(422, 'INVALID_RRULE', 'Invalid recurrence rule: invalid FREQ value');
-      });
 
       await expect(
         service.createEvent(TEST_USER_ID, {
@@ -1067,8 +1009,6 @@ describe('EventService', () => {
       (db.query.calendarCategories.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(
         makeCategory(),
       );
-      // validateRrule mock default is no-op (doesn't throw), so valid rrules pass through
-      (recurrenceService.validateRrule as ReturnType<typeof vi.fn>).mockImplementation(() => {});
 
       for (const freq of ['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY']) {
         const eventRow = makeEventRow({ rrule: `FREQ=${freq}` });

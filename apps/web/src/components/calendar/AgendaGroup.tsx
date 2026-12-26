@@ -1,10 +1,12 @@
-import { parseISO } from 'date-fns';
-import { formatInTimeZone } from 'date-fns-tz';
+import { format } from 'date-fns';
 import { Calendar, CheckCircle2, Circle, Clock, MapPin, Repeat } from 'lucide-react';
 import { memo } from 'react';
 
 import { Checkbox } from '@/components/ui/checkbox';
+import { useDisplayPreferences } from '@/hooks/use-display-preferences';
 import { useUserTimezone } from '@/hooks/use-user-timezone';
+import { eventTimeLabel, timePattern, toCalendarDate } from '@/lib/calendar-dates';
+import { isOptimistic, isSeries, occurrenceKey } from '@/lib/occurrence';
 import { cn } from '@/lib/utils';
 
 import type { CalendarCategory, Event, Task } from '@calley/shared';
@@ -13,29 +15,30 @@ import type { CalendarCategory, Event, Task } from '@calley/shared';
 
 interface AgendaEventItemProps {
   event: Event;
+  /** The day it is listed under; an event over several days is listed under each. */
+  day: Date;
   categoryColor?: string;
-  onClick?: (event: Event) => void;
+  onClick: (event: Event) => void;
 }
 
 export const AgendaEventItem = memo(function AgendaEventItem({
   event,
+  day,
   categoryColor,
   onClick,
 }: AgendaEventItemProps) {
-  const userTimezone = useUserTimezone();
+  const timezone = useUserTimezone();
+  const { timeFormat } = useDisplayPreferences();
   const color = event.color ?? categoryColor ?? 'var(--primary)';
-  const isRecurring = !!event.rrule || !!event.recurringEventId || event.isRecurringInstance;
-
-  const timeLabel = event.isAllDay
-    ? 'All day'
-    : `${formatInTimeZone(parseISO(event.startAt), userTimezone, 'h:mm a')} – ${formatInTimeZone(parseISO(event.endAt), userTimezone, 'h:mm a')}`;
+  const timeLabel = eventTimeLabel(event, timezone, timeFormat, day);
 
   return (
     <button
       type="button"
       className="flex w-full items-start gap-3 rounded-[var(--radius)] p-3 text-left transition-colors hover:bg-[var(--accent-ui)]"
       style={{ borderLeft: `4px solid ${color}` }}
-      onClick={() => onClick?.(event)}
+      onClick={() => onClick(event)}
+      disabled={isOptimistic(event)}
       aria-label={`${event.title}, ${timeLabel}`}
     >
       <div className="mt-0.5 shrink-0">
@@ -44,7 +47,7 @@ export const AgendaEventItem = memo(function AgendaEventItem({
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
           <span className="truncate font-medium">{event.title}</span>
-          {isRecurring && (
+          {isSeries(event) && (
             <Repeat
               className="h-3 w-3 shrink-0 text-[var(--muted-foreground)]"
               aria-label="Recurring"
@@ -73,8 +76,8 @@ export const AgendaEventItem = memo(function AgendaEventItem({
 interface AgendaTaskItemProps {
   task: Task;
   categoryColor?: string;
-  onToggle?: (task: Task) => void;
-  onClick?: (task: Task) => void;
+  onToggle: (task: Task) => void;
+  onClick: (task: Task) => void;
 }
 
 // Same mapping the task panel uses — a high-priority task should not be red
@@ -93,13 +96,14 @@ export const AgendaTaskItem = memo(function AgendaTaskItem({
   onToggle,
   onClick,
 }: AgendaTaskItemProps) {
-  const userTimezone = useUserTimezone();
+  const timezone = useUserTimezone();
+  const { timeFormat } = useDisplayPreferences();
+  const isPending = isOptimistic(task);
   const isDone = task.status === 'done';
   const color = categoryColor ?? 'var(--primary)';
-  const isRecurring = !!task.rrule || !!task.recurringTaskId || task.isRecurringInstance;
 
   const timeLabel = task.dueAt
-    ? formatInTimeZone(parseISO(task.dueAt), userTimezone, 'h:mm a')
+    ? format(toCalendarDate(task.dueAt, timezone), timePattern(timeFormat))
     : null;
 
   return (
@@ -113,12 +117,18 @@ export const AgendaTaskItem = memo(function AgendaTaskItem({
       <div className="mt-0.5 shrink-0">
         <Checkbox
           checked={isDone}
-          onCheckedChange={() => onToggle?.(task)}
+          onCheckedChange={() => onToggle(task)}
+          disabled={isPending}
           className="h-4 w-4"
           aria-label={`Mark "${task.title}" as ${isDone ? 'incomplete' : 'complete'}`}
         />
       </div>
-      <button type="button" className="min-w-0 flex-1 text-left" onClick={() => onClick?.(task)}>
+      <button
+        type="button"
+        className="min-w-0 flex-1 text-left"
+        onClick={() => onClick(task)}
+        disabled={isPending}
+      >
         <div className="flex items-center gap-2">
           <span className={cn('truncate font-medium', isDone && 'line-through')}>{task.title}</span>
           {task.priority !== 'none' && (
@@ -126,7 +136,7 @@ export const AgendaTaskItem = memo(function AgendaTaskItem({
               {isDone ? <CheckCircle2 className="h-3 w-3" /> : <Circle className="h-3 w-3" />}
             </span>
           )}
-          {isRecurring && (
+          {isSeries(task) && (
             <Repeat
               className="h-3 w-3 shrink-0 text-[var(--muted-foreground)]"
               aria-label="Recurring"
@@ -152,9 +162,11 @@ interface AgendaGroupProps {
   tasks: Task[];
   categoryMap: Map<string, CalendarCategory>;
   isToday: boolean;
-  onEventClick?: (event: Event) => void;
-  onTaskClick?: (task: Task) => void;
-  onTaskToggle?: (task: Task) => void;
+  /** Whether more items for this day may still be on their way. */
+  isLoading: boolean;
+  onEventClick: (event: Event) => void;
+  onTaskClick: (task: Task) => void;
+  onTaskToggle: (task: Task) => void;
 }
 
 export const AgendaGroup = memo(function AgendaGroup({
@@ -163,13 +175,11 @@ export const AgendaGroup = memo(function AgendaGroup({
   tasks,
   categoryMap,
   isToday,
+  isLoading,
   onEventClick,
   onTaskClick,
   onTaskToggle,
 }: AgendaGroupProps) {
-  const userTimezone = useUserTimezone();
-  const dayLabel = formatInTimeZone(date, userTimezone, 'EEEE');
-  const dateLabel = formatInTimeZone(date, userTimezone, 'MMMM d, yyyy');
   const hasItems = events.length > 0 || tasks.length > 0;
 
   return (
@@ -187,9 +197,11 @@ export const AgendaGroup = memo(function AgendaGroup({
             isToday ? 'text-[var(--primary)]' : 'text-[var(--foreground)]',
           )}
         >
-          {dayLabel}
+          {format(date, 'EEEE')}
         </span>
-        <span className="text-xs text-[var(--muted-foreground)]">{dateLabel}</span>
+        <span className="text-xs text-[var(--muted-foreground)]">
+          {format(date, 'MMMM d, yyyy')}
+        </span>
         {isToday && (
           <span className="rounded-full bg-[var(--primary)] px-2 py-0.5 text-[10px] font-medium text-[var(--primary-foreground)]">
             Today
@@ -201,22 +213,23 @@ export const AgendaGroup = memo(function AgendaGroup({
       <div className="px-4 py-2">
         {!hasItems && (
           <p className="py-2 text-center text-xs text-[var(--muted-foreground)]">
-            No events or tasks
+            {isLoading ? 'Loading…' : 'No events or tasks'}
           </p>
         )}
 
         {/* Events first, then tasks */}
         {events.map((event) => (
           <AgendaEventItem
-            key={event.isRecurringInstance ? `${event.id}-${event.instanceDate}` : event.id}
+            key={occurrenceKey(event)}
             event={event}
+            day={date}
             categoryColor={categoryMap.get(event.categoryId)?.color}
             onClick={onEventClick}
           />
         ))}
         {tasks.map((task) => (
           <AgendaTaskItem
-            key={task.isRecurringInstance ? `${task.id}-${task.instanceDate}` : task.id}
+            key={occurrenceKey(task)}
             task={task}
             categoryColor={categoryMap.get(task.categoryId)?.color}
             onToggle={onTaskToggle}

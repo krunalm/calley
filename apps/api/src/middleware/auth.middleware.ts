@@ -6,13 +6,11 @@ import { sessions } from '../db/schema';
 import { AppError } from '../lib/errors';
 import { logger } from '../lib/logger';
 import { lucia } from '../lib/lucia';
+import { isSessionExpired } from '../lib/session-policy';
 
 import type { AppVariables } from '../types/hono';
 import type { MiddlewareHandler } from 'hono';
 import type { Session, User } from 'lucia';
-
-/** 7-day idle timeout in milliseconds */
-const IDLE_TIMEOUT_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** Only update lastActiveAt if more than 5 minutes since last update */
 const ACTIVITY_UPDATE_THROTTLE_MS = 5 * 60 * 1000;
@@ -20,7 +18,7 @@ const ACTIVITY_UPDATE_THROTTLE_MS = 5 * 60 * 1000;
 export interface ValidatedSession {
   session: Session;
   user: User;
-  /** True when the session was idle-expired and has been invalidated. */
+  /** True when the session passed the idle or absolute limit and has been invalidated. */
   idleExpired?: boolean;
 }
 
@@ -44,15 +42,7 @@ export async function validateSessionWithIdlePolicy(
     return null;
   }
 
-  const lastActive =
-    session.lastActiveAt instanceof Date ? session.lastActiveAt : new Date(session.lastActiveAt);
-  // Guard against null/undefined lastActiveAt producing an Invalid Date
-  // (NaN arithmetic would cause the idle check to silently pass, creating permanent sessions)
-  if (isNaN(lastActive.getTime())) {
-    await lucia.invalidateSession(session.id);
-    return { session, user, idleExpired: true };
-  }
-  if (Date.now() - lastActive.getTime() > IDLE_TIMEOUT_MS) {
+  if (isSessionExpired({ ...session, createdAt: session.createdAt ?? session.lastActiveAt })) {
     await lucia.invalidateSession(session.id);
     return { session, user, idleExpired: true };
   }

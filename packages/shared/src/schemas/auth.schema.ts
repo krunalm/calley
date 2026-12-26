@@ -20,6 +20,8 @@ export const signupSchema = z.object({
     .string()
     .min(8, 'Password must be at least 8 characters')
     .max(128, 'Password must be at most 128 characters'),
+  /** The browser's timezone; without it the calendar starts out in UTC. */
+  timezone: timezoneSchema.optional(),
 });
 
 export type SignupInput = z.infer<typeof signupSchema>;
@@ -93,8 +95,20 @@ export type ChangePasswordInput = z.infer<typeof changePasswordSchema>;
 
 // ─── Delete Account ─────────────────────────────────────────────────
 
-export const deleteAccountSchema = z.object({
-  password: z.string().min(1, 'Password is required').max(128),
-});
+/** Accounts with a password confirm with it; OAuth-only accounts by typing their email. */
+export const deleteAccountSchema = z
+  .object({
+    password: z.string().min(1, 'Password is required').max(128).optional(),
+    confirmEmail: z
+      .string()
+      .trim()
+      .max(254)
+      .transform((e) => e.toLowerCase())
+      .optional(),
+  })
+  .refine((data) => data.password || data.confirmEmail, {
+    message: 'Password is required',
+    path: ['password'],
+  });
 
 export type DeleteAccountInput = z.infer<typeof deleteAccountSchema>;

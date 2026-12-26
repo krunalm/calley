@@ -1,80 +1,103 @@
 import { useDroppable } from '@dnd-kit/core';
-import { format } from 'date-fns';
-import { formatInTimeZone } from 'date-fns-tz';
+import { addMinutes, format, startOfDay } from 'date-fns';
+import { toZonedTime } from 'date-fns-tz';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 
 import { QuickCreatePopover } from '@/components/events/QuickCreatePopover';
+import { useDisplayPreferences } from '@/hooks/use-display-preferences';
 import { useUserTimezone } from '@/hooks/use-user-timezone';
+import {
+  dateKey,
+  formatHour,
+  MINUTES_PER_DAY,
+  minutesOfDay,
+  timePattern,
+  toCalendarDate,
+} from '@/lib/calendar-dates';
+import { GRID_HEIGHT } from '@/lib/calendar-dnd';
+import { layoutSegments, segmentEventForDay } from '@/lib/event-segments';
+import { occurrenceKey } from '@/lib/occurrence';
 import { cn } from '@/lib/utils';
 
-import { EventBlock } from './EventBlock';
+import { EventBlock, MIN_BLOCK_MINUTES } from './EventBlock';
 import { TaskMarker } from './TaskMarker';
 
+import type { TimeFormat } from '@/lib/calendar-dates';
+import type { DropDay } from '@/lib/calendar-dnd';
 import type { CalendarCategory, Event, Task } from '@calley/shared';
 
-/** Height of each 30-minute slot in pixels */
-export const SLOT_HEIGHT = 48;
+/** Length of the slots that new events are created in, in minutes. */
+const SLOT_MINUTES = 30;
+const SLOT_HEIGHT = (SLOT_MINUTES / MINUTES_PER_DAY) * GRID_HEIGHT;
+const HOUR_HEIGHT = GRID_HEIGHT / 24;
 
-/** Total height for 24 hours (48 slots × SLOT_HEIGHT) */
-export const GRID_HEIGHT = 48 * SLOT_HEIGHT;
+/** Slot offered to keyboard users first, at 9 AM. */
+const DEFAULT_SLOT = 9 * 60;
 
-/** Hours displayed in the time gutter */
 const HOURS = Array.from({ length: 24 }, (_, i) => i);
 
-interface TimeGridColumn {
+/** One background for all slots: a solid line on the hour, a dashed one on the half. */
+const GRID_LINES: React.CSSProperties = {
+  backgroundImage: [
+    `linear-gradient(to bottom, transparent ${HOUR_HEIGHT - 1}px, var(--border) ${HOUR_HEIGHT - 1}px)`,
+    `linear-gradient(to bottom, transparent ${SLOT_HEIGHT - 1}px, color-mix(in srgb, var(--border) 45%, transparent) ${SLOT_HEIGHT - 1}px)`,
+  ].join(', '),
+  backgroundSize: `100% ${HOUR_HEIGHT}px, 100% ${SLOT_HEIGHT}px`,
+};
+
+function toPosition(minutes: number): number {
+  return (minutes / MINUTES_PER_DAY) * GRID_HEIGHT;
+}
+
+export interface TimeGridColumn {
   date: Date;
-  dateKey: string;
-  events: Event[];
+  timedEvents: Event[];
   tasks: Task[];
 }
 
 interface TimeGridProps {
   columns: TimeGridColumn[];
   categories: Map<string, CalendarCategory>;
-  onEventClick?: (event: Event) => void;
-  onTaskClick?: (task: Task) => void;
-  onTaskToggle?: (task: Task) => void;
+  onTaskClick: (task: Task) => void;
+  onTaskToggle: (task: Task) => void;
 }
 
 export const TimeGrid = memo(function TimeGrid({
   columns,
   categories,
-  onEventClick,
   onTaskClick,
   onTaskToggle,
 }: TimeGridProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
-  const userTimezone = useUserTimezone();
+  const timezone = useUserTimezone();
+  const { timeFormat } = useDisplayPreferences();
 
   // Auto-scroll to current time on mount
   useEffect(() => {
     if (!scrollRef.current) return;
-    const scrollTarget = getCurrentTimePosition(new Date(), userTimezone) - 200;
-    scrollRef.current.scrollTop = Math.max(0, scrollTarget);
-  }, [userTimezone]);
+    const now = toPosition(minutesOfDay(toZonedTime(new Date(), timezone)));
+    scrollRef.current.scrollTop = Math.max(0, now - 200);
+  }, [timezone]);
 
   return (
     <div ref={scrollRef} className="flex-1 overflow-y-auto overflow-x-hidden">
-      <div className="relative flex" style={{ height: GRID_HEIGHT }}>
-        {/* Time gutter */}
-        <TimeGutter userTimezone={userTimezone} />
+      <div className="relative flex" style={{ height: GRID_HEIGHT }} role="row">
+        <TimeGutter timeFormat={timeFormat} />
 
-        {/* Columns */}
-        <div className="relative flex flex-1" style={{ minHeight: GRID_HEIGHT }}>
-          {columns.map((col) => (
-            <TimeGridColumnView
-              key={col.dateKey}
-              column={col}
+        <div className="relative flex min-w-0 flex-1">
+          {columns.map((column) => (
+            <DayColumn
+              key={dateKey(column.date)}
+              column={column}
               categories={categories}
-              userTimezone={userTimezone}
-              onEventClick={onEventClick}
+              timezone={timezone}
+              timeFormat={timeFormat}
               onTaskClick={onTaskClick}
               onTaskToggle={onTaskToggle}
             />
           ))}
 
-          {/* Current time indicator */}
-          <CurrentTimeIndicator userTimezone={userTimezone} />
+          <CurrentTimeIndicator timezone={timezone} timeFormat={timeFormat} />
         </div>
       </div>
     </div>
@@ -83,8 +106,7 @@ export const TimeGrid = memo(function TimeGrid({
 
 // ─── Time Gutter ──────────────────────────────────────────────────────
 
-const TimeGutter = memo(function TimeGutter({ userTimezone }: { userTimezone: string }) {
-  const now = useMemo(() => new Date(), []);
+const TimeGutter = memo(function TimeGutter({ timeFormat }: { timeFormat: TimeFormat }) {
   return (
     <div
       className="sticky left-0 z-10 w-14 shrink-0 border-r border-[var(--border)] bg-[var(--surface)]"
@@ -94,11 +116,11 @@ const TimeGutter = memo(function TimeGutter({ userTimezone }: { userTimezone: st
         <div
           key={hour}
           className="relative border-b border-[var(--border)]"
-          style={{ height: SLOT_HEIGHT * 2 }}
+          style={{ height: HOUR_HEIGHT }}
         >
           {hour > 0 && (
             <span className="numeric absolute -top-2.5 right-2 text-[10px] text-[var(--muted-foreground)]">
-              {formatHourLabel(hour, userTimezone, now)}
+              {formatHour(hour, timeFormat)}
             </span>
           )}
         </div>
@@ -107,118 +129,181 @@ const TimeGutter = memo(function TimeGutter({ userTimezone }: { userTimezone: st
   );
 });
 
-function formatHourLabel(hour: number, timezone: string, reference: Date): string {
-  const d = new Date(reference);
-  d.setHours(hour, 0, 0, 0);
-  return formatInTimeZone(d, timezone, 'h a');
-}
-
 // ─── Column ───────────────────────────────────────────────────────────
 
-interface TimeGridColumnViewProps {
+interface DayColumnProps {
   column: TimeGridColumn;
   categories: Map<string, CalendarCategory>;
-  userTimezone: string;
-  onEventClick?: (event: Event) => void;
-  onTaskClick?: (task: Task) => void;
-  onTaskToggle?: (task: Task) => void;
+  timezone: string;
+  timeFormat: TimeFormat;
+  onTaskClick: (task: Task) => void;
+  onTaskToggle: (task: Task) => void;
 }
 
-const TimeGridColumnView = memo(function TimeGridColumnView({
+const DayColumn = memo(function DayColumn({
   column,
   categories,
-  userTimezone,
-  onEventClick,
+  timezone,
+  timeFormat,
   onTaskClick,
   onTaskToggle,
-}: TimeGridColumnViewProps) {
-  // Compute event layout with overlap handling
-  const layoutEvents = useMemo(
-    () => computeEventLayout(column.events, userTimezone),
-    [column.events, userTimezone],
+}: DayColumnProps) {
+  const { date, timedEvents, tasks } = column;
+
+  const { setNodeRef, isOver } = useDroppable({
+    id: `day-column:${dateKey(date)}`,
+    data: { type: 'day', date, timed: true } satisfies DropDay,
+  });
+
+  const segments = useMemo(
+    () =>
+      layoutSegments(
+        timedEvents.flatMap((event) => segmentEventForDay(event, date, timezone) ?? []),
+        MIN_BLOCK_MINUTES,
+      ),
+    [timedEvents, date, timezone],
   );
+  const markers = useMemo(() => layoutMarkers(tasks, timezone), [tasks, timezone]);
 
   return (
-    <div className="relative flex-1 border-r border-[var(--border)]">
-      {/* Slot grid lines with QuickCreatePopover */}
-      {HOURS.map((hour) => (
-        <div key={hour} style={{ height: SLOT_HEIGHT * 2 }}>
-          <TimeSlot date={column.date} hour={hour} isHalfHour={false} />
-          <TimeSlot date={column.date} hour={hour} isHalfHour />
-        </div>
-      ))}
+    <div
+      ref={setNodeRef}
+      role="gridcell"
+      className={cn(
+        'relative min-w-0 flex-1 border-r border-[var(--border)]',
+        isOver && 'bg-[var(--accent-soft)]',
+      )}
+      style={GRID_LINES}
+    >
+      <NewEventLayer date={date} timeFormat={timeFormat} />
 
-      {/* Positioned event blocks */}
-      {layoutEvents.map((le: LayoutEvent) => (
+      {segments.map((segment) => (
         <EventBlock
-          key={le.event.id + (le.event.instanceDate ?? '')}
-          event={le.event}
-          topPx={le.topPx}
-          heightPx={le.heightPx}
-          leftPercent={le.leftPercent}
-          widthPercent={le.widthPercent}
-          categoryColor={categories.get(le.event.categoryId)?.color}
-          onClick={onEventClick}
+          key={occurrenceKey(segment.event)}
+          segment={segment}
+          day={date}
+          categoryColor={categories.get(segment.event.categoryId)?.color}
         />
       ))}
 
-      {/* Task markers */}
-      {column.tasks
-        .filter((t) => t.dueAt)
-        .map((task) => {
-          const topPx = getTimePosition(task.dueAt!, userTimezone);
-          return (
-            <TaskMarker
-              key={task.id + (task.instanceDate ?? '')}
-              task={task}
-              topPx={topPx}
-              categoryColor={categories.get(task.categoryId)?.color}
-              onClick={onTaskClick}
-              onToggle={onTaskToggle}
-            />
-          );
-        })}
+      {markers.map(({ task, top }) => (
+        <TaskMarker
+          key={occurrenceKey(task)}
+          task={task}
+          topPx={top}
+          categoryColor={categories.get(task.categoryId)?.color}
+          onClick={onTaskClick}
+          onToggle={onTaskToggle}
+        />
+      ))}
     </div>
   );
 });
 
-// ─── Time Slot (with QuickCreatePopover) ─────────────────────────────
+// ─── Tasks ────────────────────────────────────────────────────────────
 
-function TimeSlot({ date, hour, isHalfHour }: { date: Date; hour: number; isHalfHour: boolean }) {
+const MARKER_HEIGHT = 20;
+
+/**
+ * Position task markers at their due time without letting them cover each other. Tasks
+ * default to the end of the day, so several at the same time is the normal case.
+ */
+function layoutMarkers(tasks: Task[], timezone: string): { task: Task; top: number }[] {
+  const markers = tasks
+    .flatMap((task) =>
+      task.dueAt
+        ? [{ task, top: toPosition(minutesOfDay(toCalendarDate(task.dueAt, timezone))) }]
+        : [],
+    )
+    .sort((a, b) => a.top - b.top);
+
+  let top = 0;
+  for (const marker of markers) {
+    marker.top = Math.max(marker.top, top);
+    top = marker.top + MARKER_HEIGHT;
+  }
+  // Push back up whatever ended up below the end of the day
+  let bottom = GRID_HEIGHT;
+  for (const marker of [...markers].reverse()) {
+    marker.top = Math.max(0, Math.min(marker.top, bottom - MARKER_HEIGHT));
+    bottom = marker.top;
+  }
+  return markers;
+}
+
+// ─── Creating events ──────────────────────────────────────────────────
+
+/**
+ * Lets an event be created anywhere in a day's free space.
+ *
+ * It is a single button per day rather than one per half hour: those came to over 300
+ * tab stops in a week. The pointer picks the slot by position, the keyboard with the up
+ * and down arrows.
+ */
+function NewEventLayer({ date, timeFormat }: { date: Date; timeFormat: TimeFormat }) {
+  const [slot, setSlot] = useState(DEFAULT_SLOT);
+  const [showSlot, setShowSlot] = useState(false);
   const [open, setOpen] = useState(false);
-  const minutes = isHalfHour ? 30 : 0;
+  const slotRef = useRef<HTMLDivElement>(null);
 
-  const droppableId = `slot-${format(date, 'yyyy-MM-dd')}-${hour}-${minutes}`;
-  const { setNodeRef, isOver } = useDroppable({
-    id: droppableId,
-    data: { type: 'time-slot', date, hour, minutes },
-  });
+  const slotTime = addMinutes(startOfDay(date), slot);
+  const slotAt = (e: React.MouseEvent<HTMLButtonElement>) => {
+    const y = e.clientY - e.currentTarget.getBoundingClientRect().top;
+    const index = Math.floor(y / SLOT_HEIGHT);
+    return Math.min(Math.max(index * SLOT_MINUTES, 0), MINUTES_PER_DAY - SLOT_MINUTES);
+  };
 
-  const defaultTime = useMemo(() => {
-    const d = new Date(date);
-    d.setHours(hour, minutes, 0, 0);
-    return d;
-  }, [date, hour, minutes]);
+  const handleClick = (e: React.MouseEvent<HTMLButtonElement>) => {
+    // The slot decides what opens, so the trigger must not toggle on its own
+    e.preventDefault();
+    // A click without a pointer comes from the keyboard and keeps the chosen slot
+    if (e.detail > 0) setSlot(slotAt(e));
+    setOpen(true);
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+    e.preventDefault();
+    const step = e.key === 'ArrowUp' ? -SLOT_MINUTES : SLOT_MINUTES;
+    setSlot((s) => Math.min(Math.max(s + step, 0), MINUTES_PER_DAY - SLOT_MINUTES));
+    setShowSlot(true);
+  };
 
   return (
     <QuickCreatePopover
       open={open}
       onOpenChange={setOpen}
       defaultDate={date}
-      defaultTime={defaultTime}
+      defaultTime={slotTime}
+      anchor={
+        <div
+          ref={slotRef}
+          className={cn(
+            'pointer-events-none absolute inset-x-0',
+            (showSlot || open) && 'bg-[var(--accent-soft)]',
+          )}
+          style={{ top: toPosition(slot), height: SLOT_HEIGHT }}
+        />
+      }
     >
       <button
-        ref={setNodeRef}
         type="button"
-        className={cn(
-          'block h-1/2 w-full hover:bg-[var(--accent-ui)]/5',
-          isHalfHour
-            ? 'border-b border-[var(--border)]'
-            : 'border-b border-dashed border-[var(--border)]/50',
-          isOver && 'bg-[var(--primary)]/10',
-        )}
-        onClick={() => setOpen(true)}
-        aria-label={`Create event at ${hour}:${isHalfHour ? '30' : '00'} on ${format(date, 'EEEE, MMMM d')}`}
+        className="absolute inset-0 h-full w-full cursor-default focus-visible:outline-offset-[-2px]"
+        onPointerMove={(e) => {
+          if (e.pointerType !== 'mouse' || open) return;
+          setSlot(slotAt(e));
+          setShowSlot(true);
+        }}
+        onPointerLeave={() => setShowSlot(false)}
+        onFocus={(e) => {
+          if (!e.currentTarget.matches(':focus-visible')) return;
+          setShowSlot(true);
+          slotRef.current?.scrollIntoView({ block: 'nearest' });
+        }}
+        onBlur={() => setShowSlot(false)}
+        onKeyDown={handleKeyDown}
+        onClick={handleClick}
+        aria-label={`Create event at ${format(slotTime, timePattern(timeFormat))} on ${format(date, 'EEEE, MMMM d')}. Up and down arrows change the time.`}
       />
     </QuickCreatePopover>
   );
@@ -239,7 +324,13 @@ function TimeSlot({ date, hour, isHalfHour }: { date: Date; hour: number; isHalf
  * same basis the hour gutter and the event blocks use — so the chip cannot
  * disagree with the line it labels, and neither can drift from the grid.
  */
-function CurrentTimeIndicator({ userTimezone }: { userTimezone: string }) {
+function CurrentTimeIndicator({
+  timezone,
+  timeFormat,
+}: {
+  timezone: string;
+  timeFormat: TimeFormat;
+}) {
   const [now, setNow] = useState(() => new Date());
 
   // Tick on the minute boundary, not on whatever second we happened to mount.
@@ -260,137 +351,20 @@ function CurrentTimeIndicator({ userTimezone }: { userTimezone: string }) {
     };
   }, []);
 
-  const position = getCurrentTimePosition(now, userTimezone);
-
-  if (position < 0) return null;
+  const local = toZonedTime(now, timezone);
 
   return (
     <div
       className="pointer-events-none absolute left-0 right-0 z-20"
-      style={{ top: position }}
+      style={{ top: toPosition(minutesOfDay(local)) }}
       aria-hidden="true"
     >
       <div className="relative flex items-center">
         <span className="numeric absolute right-full mr-1 rounded-[var(--radius-sm)] bg-[var(--color-accent)] px-1 py-px text-[10px] leading-none text-[var(--primary-foreground)] shadow-[var(--shadow-sm)]">
-          {formatInTimeZone(now, userTimezone, 'h:mm a')}
+          {format(local, timePattern(timeFormat))}
         </span>
         <div className="h-[2px] flex-1 bg-[var(--color-accent)]" />
       </div>
     </div>
   );
-}
-
-function getCurrentTimePosition(now: Date, timezone: string): number {
-  const [hours, minutes] = formatInTimeZone(now, timezone, 'HH:mm').split(':').map(Number);
-  const minutesSinceMidnight = hours * 60 + minutes;
-  return (minutesSinceMidnight / (24 * 60)) * GRID_HEIGHT;
-}
-
-// ─── Event Layout Algorithm ───────────────────────────────────────────
-
-export interface LayoutEvent {
-  event: Event;
-  topPx: number;
-  heightPx: number;
-  leftPercent: number;
-  widthPercent: number;
-}
-
-function getTimePosition(isoString: string, timezone: string): number {
-  const date = new Date(isoString);
-  const formatted = formatInTimeZone(date, timezone, 'HH:mm');
-  const [h, m] = formatted.split(':').map(Number);
-  const minutesSinceMidnight = h * 60 + m;
-  return (minutesSinceMidnight / (24 * 60)) * GRID_HEIGHT;
-}
-
-/**
- * Computes overlap layout for events in a single column.
- * Events that overlap in time are placed side-by-side with reduced width.
- */
-function computeEventLayout(events: Event[], timezone: string): LayoutEvent[] {
-  // Filter to timed events only (all-day handled separately in AllDayRow)
-  const timedEvents = events.filter((e) => !e.isAllDay);
-  if (timedEvents.length === 0) return [];
-
-  // Calculate positions
-  const positioned = timedEvents.map((event) => {
-    const topPx = getTimePosition(event.startAt, timezone);
-    const bottomPx = getTimePosition(event.endAt, timezone);
-    const heightPx = Math.max(bottomPx - topPx, SLOT_HEIGHT / 2); // minimum height
-    return { event, topPx, heightPx };
-  });
-
-  // Sort by start time, then by duration (longer first)
-  positioned.sort((a, b) => a.topPx - b.topPx || b.heightPx - a.heightPx);
-
-  // Assign columns using a greedy algorithm
-  const columns: { topPx: number; heightPx: number; colIndex: number }[][] = [];
-  const eventColMap = new Map<string, { colIndex: number }>();
-
-  for (const item of positioned) {
-    let placed = false;
-
-    for (let col = 0; col < columns.length; col++) {
-      const lastInCol = columns[col][columns[col].length - 1];
-      if (lastInCol.topPx + lastInCol.heightPx <= item.topPx) {
-        columns[col].push({ ...item, colIndex: col });
-        eventColMap.set(item.event.id + (item.event.instanceDate ?? ''), {
-          colIndex: col,
-        });
-        placed = true;
-        break;
-      }
-    }
-
-    if (!placed) {
-      const colIndex = columns.length;
-      columns.push([{ ...item, colIndex }]);
-      eventColMap.set(item.event.id + (item.event.instanceDate ?? ''), {
-        colIndex,
-      });
-    }
-  }
-
-  return positioned.map((item) => {
-    const key = item.event.id + (item.event.instanceDate ?? '');
-    const colInfo = eventColMap.get(key)!;
-
-    // Find how many columns overlap with this event
-    const overlapCols = findOverlapColumns(item, positioned, eventColMap);
-    const widthPercent = 100 / overlapCols;
-    const leftPercent = colInfo.colIndex * widthPercent;
-
-    return {
-      ...item,
-      leftPercent,
-      widthPercent,
-    };
-  });
-}
-
-/**
- * Find the maximum number of simultaneously overlapping events for a given event.
- */
-function findOverlapColumns(
-  target: { event: Event; topPx: number; heightPx: number },
-  allItems: { event: Event; topPx: number; heightPx: number }[],
-  colMap: Map<string, { colIndex: number }>,
-): number {
-  const targetEnd = target.topPx + target.heightPx;
-  let maxCol = 0;
-
-  for (const item of allItems) {
-    const itemEnd = item.topPx + item.heightPx;
-    // Check overlap
-    if (item.topPx < targetEnd && itemEnd > target.topPx) {
-      const key = item.event.id + (item.event.instanceDate ?? '');
-      const colInfo = colMap.get(key);
-      if (colInfo) {
-        maxCol = Math.max(maxCol, colInfo.colIndex + 1);
-      }
-    }
-  }
-
-  return Math.max(maxCol, 1);
 }

@@ -7,7 +7,7 @@ export const Route = createLazyFileRoute('/_app/settings/profile')({
   component: ProfilePage,
 });
 
-export default function ProfilePage() {
+function ProfilePage() {
   return (
     <SettingsLayout>
       <ProfileSettings />

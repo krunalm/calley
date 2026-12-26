@@ -1,12 +1,15 @@
 import { createFileRoute, Outlet, redirect } from '@tanstack/react-router';
 import { lazy, Suspense, useCallback, useState } from 'react';
+import { toast } from 'sonner';
 
+import { DndCalendarProvider } from '@/components/calendar/DndCalendarProvider';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { Sidebar } from '@/components/layout/Sidebar';
 import { Topbar } from '@/components/layout/Topbar';
 import { OfflineBanner } from '@/components/OfflineBanner';
+import { Button } from '@/components/ui/button';
 import {
-  useCategories,
+  useCategoryList,
   useCreateCategory,
   useDeleteCategory,
   useUpdateCategory,
@@ -14,7 +17,8 @@ import {
 import { useKeyboardShortcuts } from '@/hooks/use-keyboard-shortcuts';
 import { useSSE } from '@/hooks/use-sse';
 import { useTimezoneChange } from '@/hooks/use-timezone-change';
-import { queryKeys } from '@/lib/query-keys';
+import { loadSessionUser } from '@/lib/auth-guard';
+import { claimDevice } from '@/lib/device-data';
 import { useCalendarStore } from '@/stores/calendar-store';
 import { useUIStore } from '@/stores/ui-store';
 
@@ -42,45 +46,60 @@ const LazyTaskDrawer = lazy(() =>
 
 // Keep each overlay mounted after first use so filters, exit animations and
 // focus restoration survive closing it. Closed overlays cost no initial fetch.
+// Each has a boundary of its own: one that fails to load, as happens after a new
+// version is deployed, must not take the calendar down with it.
 function LoadOnFirstOpen({ open, children }: { open: boolean; children: ReactNode }) {
   const [opened, setOpened] = useState(open);
   if (open && !opened) setOpened(true);
-  return open || opened ? <Suspense fallback={null}>{children}</Suspense> : null;
+  if (!open && !opened) return null;
+  return (
+    <ErrorBoundary
+      fallback={null}
+      resetKey={open}
+      onError={() => toast.error('That could not be opened. Reload the page and try again.')}
+    >
+      <Suspense fallback={null}>{children}</Suspense>
+    </ErrorBoundary>
+  );
 }
 
 export const Route = createFileRoute('/_app')({
   beforeLoad: async ({ context }) => {
     const { queryClient } = context as { queryClient: QueryClient };
-    try {
-      await queryClient.ensureQueryData({
-        queryKey: queryKeys.user.me,
-        queryFn: () =>
-          fetch(`${import.meta.env.VITE_API_URL || 'http://localhost:4000'}/auth/me`, {
-            credentials: 'include',
-          }).then(async (res) => {
-            if (res.status === 401 || res.status === 403) {
-              throw new Error('Not authenticated');
-            }
-            if (!res.ok) {
-              const text = await res.text().catch(() => 'Unknown server error');
-              throw new Error(`Server error (${res.status}): ${text}`);
-            }
-            return res.json();
-          }),
-        staleTime: 5 * 60 * 1000,
-      });
-    } catch {
-      throw redirect({ to: '/login' });
+    const user = await loadSessionUser(queryClient);
+    if (!user) throw redirect({ to: '/login' });
+    useCalendarStore.getState().setTimezone(user.timezone);
+    if (claimDevice(user.id)) {
+      // The stores were filled from the previous account's data when the page loaded
+      window.location.reload();
     }
   },
   component: AppLayout,
+  errorComponent: ServerUnavailable,
 });
 
-export default function AppLayout() {
-  const { data: categories = [] } = useCategories();
-  const createCategory = useCreateCategory();
-  const updateCategory = useUpdateCategory();
-  const deleteCategory = useDeleteCategory();
+/** Shown when it could not be established who is signed in, instead of the login page. */
+function ServerUnavailable() {
+  return (
+    <div className="flex h-screen flex-col items-center justify-center gap-4 p-6 text-center">
+      <div>
+        <h1 className="text-lg font-semibold">Calley cannot be reached</h1>
+        <p className="mt-1 text-sm text-[var(--muted-foreground)]">
+          You are still signed in. Check your connection and try again.
+        </p>
+      </div>
+      <Button variant="outline" onClick={() => window.location.reload()}>
+        Try again
+      </Button>
+    </div>
+  );
+}
+
+function AppLayout() {
+  const categories = useCategoryList();
+  const { mutate: createCategory } = useCreateCategory();
+  const { mutate: updateCategory } = useUpdateCategory();
+  const { mutate: deleteCategory } = useDeleteCategory();
 
   const panelOpen = useCalendarStore((s) => s.isTaskPanelOpen);
   const eventOpen = useUIStore((s) => s.eventDrawer.open);
@@ -99,25 +118,10 @@ export default function AppLayout() {
   useTimezoneChange();
   useSSE();
 
-  const handleCreateCategory = useCallback(
-    (data: { name: string; color: string }) => {
-      createCategory.mutate(data);
-    },
-    [createCategory],
-  );
-
   const handleUpdateCategory = useCallback(
-    (categoryId: string, data: { name?: string; color?: string }) => {
-      updateCategory.mutate({ categoryId, data });
-    },
+    (categoryId: string, data: { name?: string; color?: string }) =>
+      updateCategory({ categoryId, data }),
     [updateCategory],
-  );
-
-  const handleDeleteCategory = useCallback(
-    (categoryId: string) => {
-      deleteCategory.mutate(categoryId);
-    },
-    [deleteCategory],
   );
 
   return (
@@ -140,21 +144,24 @@ export default function AppLayout() {
       <div className="relative flex flex-1 overflow-hidden">
         <Sidebar
           categories={categories}
-          onCreateCategory={handleCreateCategory}
+          onCreateCategory={createCategory}
           onUpdateCategory={handleUpdateCategory}
-          onDeleteCategory={handleDeleteCategory}
+          onDeleteCategory={deleteCategory}
         />
 
-        <main id="main-content" className="flex-1 overflow-auto">
-          <ErrorBoundary>
-            <Outlet />
-          </ErrorBoundary>
-        </main>
+        {/* Around both, so that tasks can be dragged from the panel onto the calendar */}
+        <DndCalendarProvider>
+          <main id="main-content" className="min-w-0 flex-1 overflow-auto" tabIndex={-1}>
+            <ErrorBoundary>
+              <Outlet />
+            </ErrorBoundary>
+          </main>
 
-        {/* Task panel — renders next to main content */}
-        <LoadOnFirstOpen open={panelOpen}>
-          <LazyTaskPanel />
-        </LoadOnFirstOpen>
+          {/* Task panel — renders next to main content */}
+          <LoadOnFirstOpen open={panelOpen}>
+            <LazyTaskPanel />
+          </LoadOnFirstOpen>
+        </DndCalendarProvider>
       </div>
 
       {/* Global overlays — lazy loaded, rendered only when needed */}

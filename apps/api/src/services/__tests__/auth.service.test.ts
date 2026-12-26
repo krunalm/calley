@@ -61,6 +61,8 @@ vi.mock('../../emails/account-lockout', () => ({
   accountLockoutEmail: vi.fn().mockReturnValue({ html: '<p>locked</p>', text: 'locked' }),
 }));
 
+vi.mock('../sse.service', () => ({ sseService: { disconnect: vi.fn() } }));
+
 // Mock argon2
 vi.mock('argon2', () => ({
   default: {
@@ -77,6 +79,8 @@ import { sendEmail } from '../../lib/email';
 import { lucia } from '../../lib/lucia';
 import { auditService } from '../audit.service';
 import { AuthService } from '../auth.service';
+import { sseService } from '../sse.service';
+import { mockTransactions } from './fake-tx';
 
 // ─── Test Fixtures ──────────────────────────────────────────────────
 
@@ -146,6 +150,7 @@ describe('AuthService', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockTransactions(db, async () => undefined);
     service = new AuthService();
     // Default: enforceMaxSessions finds no existing sessions
     (db.query.sessions.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([]);
@@ -171,10 +176,19 @@ describe('AuthService', () => {
         .mockReturnValueOnce(insertChainNoReturn); // calendarCategories insert
 
       const result = await service.signup(
-        { email: 'test@example.com', password: 'SecureP@ss123', name: 'Test User' },
+        {
+          email: 'test@example.com',
+          password: 'SecureP@ss123',
+          name: 'Test User',
+          timezone: 'Asia/Kolkata',
+        },
         META,
       );
 
+      expect(insertChain.values).toHaveBeenCalledWith(
+        expect.objectContaining({ timezone: 'Asia/Kolkata' }),
+      );
+      expect(result.user.hasPassword).toBe(true);
       expect(result.user.id).toBe(TEST_USER_ID);
       expect(result.user.email).toBe('test@example.com');
       expect(result.cookie.name).toBe('calley_session');
@@ -190,6 +204,20 @@ describe('AuthService', () => {
       expect(auditService.log).toHaveBeenCalledWith(
         expect.objectContaining({ action: 'user.signup', userId: TEST_USER_ID }),
       );
+    });
+
+    it('should report a simultaneous signup with the same email as a conflict', async () => {
+      vi.mocked(db.query.users.findFirst).mockResolvedValue(undefined);
+      vi.mocked(db.transaction).mockRejectedValue(
+        Object.assign(new Error('Failed query'), { cause: { code: '23505' } }),
+      );
+
+      await expect(
+        service.signup(
+          { email: 'test@example.com', password: 'SecureP@ss123', name: 'Test User' },
+          META,
+        ),
+      ).rejects.toMatchObject({ statusCode: 409, code: 'CONFLICT' });
     });
 
     it('should throw CONFLICT when email already exists', async () => {
@@ -475,7 +503,7 @@ describe('AuthService', () => {
       const userRow = makeUserRow();
       (db.query.users.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(userRow);
       (argon2.verify as ReturnType<typeof vi.fn>).mockResolvedValue(true);
-      mockUpdateChain([]);
+      const updateChain = mockUpdateChain([]);
 
       // Mock other sessions to be invalidated
       (db.query.sessions.findMany as ReturnType<typeof vi.fn>).mockResolvedValue([
@@ -500,6 +528,11 @@ describe('AuthService', () => {
       expect(lucia.invalidateSession).toHaveBeenCalledTimes(2);
       expect(lucia.invalidateSession).toHaveBeenCalledWith('session_other_1');
       expect(lucia.invalidateSession).toHaveBeenCalledWith('session_other_2');
+      expect(sseService.disconnect).toHaveBeenCalledWith(TEST_USER_ID, {
+        sessionId: 'session_other_1',
+      });
+      // Outstanding reset links stop working
+      expect(updateChain.set).toHaveBeenCalledWith({ usedAt: expect.any(Date) });
       // Audit log
       expect(auditService.log).toHaveBeenCalledWith(
         expect.objectContaining({ action: 'user.password.changed', userId: TEST_USER_ID }),
@@ -565,7 +598,8 @@ describe('AuthService', () => {
       expect(db.delete).toHaveBeenCalled();
     });
 
-    it('should throw UNAUTHORIZED when password is wrong', async () => {
+    // Not UNAUTHORIZED: the client treats that as "signed out" and leaves the page.
+    it('should throw INVALID_CREDENTIALS when password is wrong', async () => {
       const userRow = makeUserRow();
       (db.query.users.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(userRow);
       (argon2.verify as ReturnType<typeof vi.fn>).mockResolvedValue(false);
@@ -574,7 +608,7 @@ describe('AuthService', () => {
         service.deleteAccount(TEST_USER_ID, { password: 'wrong' }, META),
       ).rejects.toMatchObject({
         statusCode: 401,
-        code: 'UNAUTHORIZED',
+        code: 'INVALID_CREDENTIALS',
         message: 'Password is incorrect',
       });
     });
@@ -590,16 +624,40 @@ describe('AuthService', () => {
       });
     });
 
-    it('should throw VALIDATION_ERROR for OAuth-only account without password', async () => {
-      const userRow = makeUserRow({ passwordHash: null });
-      (db.query.users.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(userRow);
+    describe('for an OAuth-only account', () => {
+      const recently = () => ({ ...META, sessionCreatedAt: new Date(Date.now() - 60_000) });
 
-      await expect(
-        service.deleteAccount(TEST_USER_ID, { password: 'anything' }, META),
-      ).rejects.toMatchObject({
-        statusCode: 400,
-        code: 'VALIDATION_ERROR',
-        message: 'Cannot verify identity for this account',
+      beforeEach(() => {
+        vi.mocked(db.query.users.findFirst).mockResolvedValue(
+          makeUserRow({ passwordHash: null }) as never,
+        );
+        mockDeleteChain();
+      });
+
+      it('should delete it once the email is confirmed', async () => {
+        await service.deleteAccount(TEST_USER_ID, { confirmEmail: 'test@example.com' }, recently());
+        expect(db.delete).toHaveBeenCalled();
+      });
+
+      it.each([{ password: 'anything' }, { confirmEmail: 'other@example.com' }])(
+        'should refuse %j',
+        async (input) => {
+          await expect(
+            service.deleteAccount(TEST_USER_ID, input, recently()),
+          ).rejects.toMatchObject({ statusCode: 422, code: 'VALIDATION_ERROR' });
+          expect(db.delete).not.toHaveBeenCalled();
+        },
+      );
+
+      it('should require a recent sign-in', async () => {
+        await expect(
+          service.deleteAccount(
+            TEST_USER_ID,
+            { confirmEmail: 'test@example.com' },
+            { ...META, sessionCreatedAt: new Date(Date.now() - 60 * 60_000) },
+          ),
+        ).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' });
+        expect(db.delete).not.toHaveBeenCalled();
       });
     });
   });
@@ -630,13 +688,23 @@ describe('AuthService', () => {
       // Token was created in transaction
       expect(db.transaction).toHaveBeenCalled();
       expect(tx.insert).toHaveBeenCalled();
-      // Email was sent
-      expect(sendEmail).toHaveBeenCalledWith(
-        expect.objectContaining({
-          to: 'test@example.com',
-          subject: expect.stringContaining('Reset Your Password'),
-        }),
+      // Email was sent, in the background
+      await vi.waitFor(() =>
+        expect(sendEmail).toHaveBeenCalledWith(
+          expect.objectContaining({
+            to: 'test@example.com',
+            subject: expect.stringContaining('Reset Your Password'),
+          }),
+        ),
       );
+    });
+
+    // Waiting only happens for registered addresses, so it would reveal them.
+    it('should not wait for the token or the email', async () => {
+      vi.mocked(db.query.users.findFirst).mockResolvedValue(makeUserRow() as never);
+      vi.mocked(db.transaction).mockReturnValue(new Promise(() => {}) as never);
+
+      await expect(service.forgotPassword({ email: 'test@example.com' })).resolves.toBeUndefined();
     });
 
     it('should silently succeed for non-existent email (no enumeration)', async () => {
@@ -652,15 +720,16 @@ describe('AuthService', () => {
       expect(db.transaction).not.toHaveBeenCalled();
     });
 
-    it('should silently succeed for OAuth-only user without password', async () => {
-      const userRow = makeUserRow({ passwordHash: null });
-      (db.query.users.findFirst as ReturnType<typeof vi.fn>).mockResolvedValue(userRow);
+    it('should let an OAuth-only user set a password', async () => {
+      vi.mocked(db.query.users.findFirst).mockResolvedValue(
+        makeUserRow({ passwordHash: null }) as never,
+      );
+      mockUpdateChain([]);
+      vi.mocked(db.insert).mockReturnValue({ values: vi.fn() } as never);
 
-      await expect(service.forgotPassword({ email: 'test@example.com' })).resolves.toBeUndefined();
+      await service.forgotPassword({ email: 'test@example.com' });
 
-      // No email sent
-      expect(sendEmail).not.toHaveBeenCalled();
-      expect(db.transaction).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(sendEmail).toHaveBeenCalled());
     });
   });
 

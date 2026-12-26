@@ -601,9 +601,7 @@ describe('RecurrenceService', () => {
       expect(mar15!.color).toBe('#ff0000');
     });
 
-    it('should match exceptions by full timestamp, not just date', () => {
-      // Two exceptions on the same date but different times should
-      // only match their respective occurrences
+    it('should apply an exception only to its own occurrence', () => {
       const event = makeRecurrableEvent({
         id: 'evt_twice_daily_12345678901',
         rrule: 'FREQ=DAILY',
@@ -1286,6 +1284,188 @@ describe('RecurrenceService', () => {
     });
   });
 
+  // ─── Timezones, moved occurrences, series moves ─────────────────────
+
+  describe('series in a timezone', () => {
+    const NY = 'America/New_York';
+
+    it('keeps the local time of day across DST', () => {
+      const event = makeRecurrableEvent({
+        rrule: 'FREQ=WEEKLY',
+        timezone: NY,
+        startAt: '2026-10-26T13:00:00.000Z',
+        endAt: '2026-10-26T14:00:00.000Z',
+      });
+      const result = service.expandRecurringEvents(
+        [event],
+        '2026-10-26T00:00:00Z',
+        '2026-11-08T00:00:00Z',
+      );
+      expect(result.map((r) => r.startAt)).toEqual([
+        '2026-10-26T13:00:00.000Z',
+        '2026-11-02T14:00:00.000Z',
+      ]);
+    });
+
+    it('covers the whole local day for an all-day event on a 25-hour day', () => {
+      const event = makeRecurrableEvent({
+        rrule: 'FREQ=DAILY',
+        timezone: NY,
+        isAllDay: true,
+        startAt: '2026-10-30T04:00:00.000Z',
+        endAt: '2026-10-31T03:59:59.000Z',
+      });
+      const result = service.expandRecurringEvents(
+        [event],
+        '2026-11-01T04:00:00Z',
+        '2026-11-02T05:00:00Z',
+      );
+      expect(result.map((r) => [r.startAt, r.endAt])).toEqual([
+        ['2026-11-01T04:00:00.000Z', '2026-11-02T04:59:59.000Z'],
+      ]);
+    });
+
+    it('still honours exDates and overrides after the series changes time of day', () => {
+      const event = makeRecurrableEvent({
+        id: 'evt_moved',
+        rrule: 'FREQ=DAILY',
+        startAt: '2026-03-01T15:00:00.000Z',
+        endAt: '2026-03-01T16:00:00.000Z',
+        // Recorded while the series was at 10:00.
+        exDates: ['2026-03-02T10:00:00.000Z'],
+      });
+      const result = service.expandRecurringEvents(
+        [event],
+        '2026-03-01T00:00:00Z',
+        '2026-03-04T00:00:00Z',
+        [
+          makeException({
+            recurringEventId: 'evt_moved',
+            originalDate: '2026-03-03T10:00:00.000Z',
+            overrides: { title: 'Edited' },
+          }),
+        ],
+      );
+      expect(result.map((r) => [r.startAt, r.title])).toEqual([
+        ['2026-03-01T15:00:00.000Z', 'Recurring Event'],
+        ['2026-03-03T15:00:00.000Z', 'Edited'],
+      ]);
+    });
+  });
+
+  describe('occurrences moved into the window', () => {
+    const event = makeRecurrableEvent({
+      id: 'evt_far',
+      rrule: 'FREQ=WEEKLY;COUNT=5',
+      startAt: '2026-03-02T10:00:00.000Z',
+      endAt: '2026-03-02T11:00:00.000Z',
+    });
+    const movedToJune = (originalDate: string) =>
+      makeException({
+        recurringEventId: 'evt_far',
+        originalDate,
+        overrides: { startAt: '2026-06-10T10:00:00.000Z', endAt: '2026-06-10T11:00:00.000Z' },
+      });
+    const june = (exceptions: ExceptionOverride[], exDates: string[] = []) =>
+      service.expandRecurringEvents(
+        [{ ...event, exDates }],
+        '2026-06-01T00:00:00Z',
+        '2026-07-01T00:00:00Z',
+        exceptions,
+      );
+
+    it('lists one moved in from another month', () => {
+      const result = june([movedToJune('2026-03-09T10:00:00.000Z')]);
+      expect(result).toHaveLength(1);
+      expect(result[0]).toMatchObject({
+        startAt: '2026-06-10T10:00:00.000Z',
+        instanceDate: '2026-03-09T10:00:00.000Z',
+      });
+    });
+
+    it('ignores overrides for days the series no longer includes', () => {
+      expect(june([movedToJune('2026-03-10T10:00:00.000Z')])).toHaveLength(0);
+      expect(june([movedToJune('2026-04-06T10:00:00.000Z')])).toHaveLength(0); // past COUNT
+      expect(
+        june([movedToJune('2026-03-09T10:00:00.000Z')], ['2026-03-09T10:00:00.000Z']),
+      ).toHaveLength(0);
+    });
+  });
+
+  describe('series queries', () => {
+    const monthly = {
+      rrule: 'FREQ=MONTHLY',
+      start: new Date('2026-01-15T10:00:00Z'),
+      timezone: null,
+    };
+
+    it('reports what precedes an occurrence', () => {
+      expect(service.occurrencesBefore(monthly, new Date('2026-01-15T10:00:00Z'))).toBe('none');
+      const february = new Date('2026-02-15T10:00:00Z');
+      expect(service.occurrencesBefore(monthly, february)).toBe('some');
+      expect(service.occurrencesBefore({ ...monthly, exDates: [monthly.start] }, february)).toBe(
+        'excluded',
+      );
+    });
+
+    it('finds the next occurrence, skipping deleted ones and following moved ones', () => {
+      const series = { ...monthly, exDates: [new Date('2026-02-15T10:00:00Z')] };
+      const next = (exceptions: ExceptionOverride[]) =>
+        service.nextOccurrence(series, exceptions, monthly.start)?.start.toISOString();
+
+      expect(next([])).toBe('2026-03-15T10:00:00.000Z');
+      const moveMarchTo = (startAt: string) => [
+        makeException({ originalDate: '2026-03-15T10:00:00.000Z', overrides: { startAt } }),
+      ];
+      expect(next(moveMarchTo('2026-03-01T08:00:00.000Z'))).toBe('2026-03-01T08:00:00.000Z');
+      expect(next(moveMarchTo('2026-05-01T08:00:00.000Z'))).toBe('2026-04-15T10:00:00.000Z');
+    });
+
+    it('returns null once the series is over', () => {
+      const ended = { ...monthly, rrule: 'FREQ=MONTHLY;COUNT=2' };
+      expect(service.nextOccurrence(ended, [], new Date('2026-02-15T10:00:00Z'))).toBeNull();
+    });
+  });
+
+  describe('moveSeries', () => {
+    it('applies the change made to one occurrence to the series start', () => {
+      // Weekly on Mondays at 09:00 New York; the November (EST) occurrence is
+      // dragged to Tuesday 11:00. The October (EDT) start must become Tue 11:00 EDT.
+      const moved = service.moveSeries(
+        {
+          rrule: 'FREQ=WEEKLY;BYDAY=MO',
+          start: new Date('2026-10-05T13:00:00Z'),
+          timezone: 'America/New_York',
+        },
+        new Date('2026-11-09T14:00:00Z'),
+        new Date('2026-11-10T16:00:00Z'),
+      );
+      expect(moved.start.toISOString()).toBe('2026-10-06T15:00:00.000Z');
+      expect(moved.rrule).toBe('FREQ=WEEKLY;BYDAY=TU');
+      expect(moved.dayDelta).toBe(1);
+    });
+  });
+
+  describe('validateRrule limits', () => {
+    it.each([
+      'FREQ=DAILY;INTERVAL=-1',
+      'FREQ=DAILY;INTERVAL=1000',
+      'FREQ=DAILY;COUNT=1001',
+      'FREQ=DAILY;COUNT=2;UNTIL=20260401',
+      'FREQ=DAILY;COUNT=1\nATTENDEE:x',
+    ])('rejects %j', (rrule) => {
+      expect(() => service.validateRrule(rrule)).toThrow(AppError);
+    });
+
+    it('rejects a rule that never occurs', () => {
+      const start = new Date('2026-01-01T10:00:00Z');
+      expect(() => service.validateRrule('FREQ=DAILY;BYMONTH=2;BYMONTHDAY=30', start)).toThrow(
+        /never/,
+      );
+      expect(() => service.validateRrule('FREQ=DAILY;UNTIL=20251231', start)).toThrow(/never/);
+    });
+  });
+
   // ─── terminateSeriesAt ─────────────────────────────────────────────
 
   describe('terminateSeriesAt', () => {
@@ -1297,8 +1477,9 @@ describe('RecurrenceService', () => {
 
       expect(result).toContain('FREQ=DAILY');
       expect(result).toContain('UNTIL=');
-      // UNTIL should be 1ms before the split date
-      expect(result).toContain('20260320T095959');
+      // The end of the day before the split, not the second before the occurrence:
+      // moving the head to an earlier time must not bring the split day back.
+      expect(result).toContain('20260319T235959Z');
     });
 
     it('should remove existing UNTIL before adding new one', () => {
@@ -1309,7 +1490,7 @@ describe('RecurrenceService', () => {
 
       // Should not have the old UNTIL
       expect(result).not.toContain('20260401');
-      expect(result).toContain('20260320T095959');
+      expect(result).toContain('20260319T235959Z');
     });
 
     it('should remove existing COUNT before adding UNTIL', () => {

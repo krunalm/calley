@@ -6,7 +6,6 @@ import {
   format,
   isSameDay,
   isSameMonth,
-  isToday,
   startOfMonth,
   startOfWeek,
   subMonths,
@@ -15,13 +14,17 @@ import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { memo, useEffect, useState } from 'react';
 
 import { Button } from '@/components/ui/button';
+import { useDisplayPreferences } from '@/hooks/use-display-preferences';
+import { useToday } from '@/hooks/use-today';
 import { cn } from '@/lib/utils';
 import { useCalendarStore } from '@/stores/calendar-store';
 
-const DAY_LABELS = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
-
 export const MiniCalendar = memo(function MiniCalendar() {
-  const { currentDate, setDate, setView } = useCalendarStore();
+  const currentDate = useCalendarStore((s) => s.currentDate);
+  const setDate = useCalendarStore((s) => s.setDate);
+  const setView = useCalendarStore((s) => s.setView);
+  const { weekStartsOn } = useDisplayPreferences();
+  const todayDate = useToday();
   const [displayMonth, setDisplayMonth] = useState(() => startOfMonth(currentDate));
 
   useEffect(() => {
@@ -30,8 +33,8 @@ export const MiniCalendar = memo(function MiniCalendar() {
 
   const monthStart = startOfMonth(displayMonth);
   const monthEnd = endOfMonth(displayMonth);
-  const calendarStart = startOfWeek(monthStart, { weekStartsOn: 0 });
-  const calendarEnd = endOfWeek(monthEnd, { weekStartsOn: 0 });
+  const calendarStart = startOfWeek(monthStart, { weekStartsOn });
+  const calendarEnd = endOfWeek(monthEnd, { weekStartsOn });
 
   const days = eachDayOfInterval({ start: calendarStart, end: calendarEnd });
 
@@ -75,12 +78,12 @@ export const MiniCalendar = memo(function MiniCalendar() {
 
       {/* Day labels */}
       <div className="grid grid-cols-7 text-center">
-        {DAY_LABELS.map((label) => (
+        {days.slice(0, 7).map((day) => (
           <span
-            key={label}
+            key={day.getDay()}
             className="text-[10px] font-medium uppercase tracking-wide text-[var(--muted-foreground)]"
           >
-            {label}
+            {format(day, 'EEEEEE')}
           </span>
         ))}
       </div>
@@ -89,7 +92,7 @@ export const MiniCalendar = memo(function MiniCalendar() {
       <div className="grid grid-cols-7 text-center">
         {days.map((day) => {
           const selected = isSameDay(day, currentDate);
-          const today = isToday(day);
+          const today = isSameDay(day, todayDate);
           const inMonth = isSameMonth(day, displayMonth);
 
           return (

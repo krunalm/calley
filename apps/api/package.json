@@ -5,8 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch --env-file-if-exists=.env src/index.ts",
-    "build": "tsc --noEmit && esbuild src/index.ts --bundle --platform=node --format=esm --packages=external --sourcemap --outfile=dist/index.js",
+    "build": "tsc --noEmit && esbuild src/index.ts src/migrate.ts --bundle --platform=node --format=esm --packages=external --sourcemap --outdir=dist",
     "start": "node dist/index.js",
+    "start:migrate": "node dist/migrate.js",
     "type-check": "tsc --noEmit",
     "lint": "eslint src/",
     "format": "prettier --check \"src/**/*.ts\"",

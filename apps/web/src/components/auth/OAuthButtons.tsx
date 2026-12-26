@@ -2,8 +2,8 @@ import { useState } from 'react';
 
 import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/Spinner';
-
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:4000';
+import { API_URL } from '@/lib/api-client';
+import { browserTimezone } from '@/lib/browser-timezone';
 
 function GoogleIcon() {
   return (
@@ -45,7 +45,8 @@ export function OAuthButtons() {
 
   const handleOAuth = (provider: 'google' | 'github') => {
     setRedirectingTo(provider);
-    window.location.href = `${API_URL}/auth/oauth/${provider}`;
+    const timezone = encodeURIComponent(browserTimezone());
+    window.location.href = `${API_URL}/auth/oauth/${provider}?timezone=${timezone}`;
   };
 
   return (

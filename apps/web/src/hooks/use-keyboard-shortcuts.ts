@@ -7,15 +7,19 @@ import { useUIStore } from '@/stores/ui-store';
 
 import type { CalendarView } from '@/stores/calendar-store';
 
-export interface KeyboardShortcutsState {
-  shortcutsHelpOpen: boolean;
+/** Whether something is open on top of the page that keys are meant for. */
+function isOverlayOpen(): boolean {
+  return ['dialog', 'alertdialog', 'menu', 'listbox'].some((role) =>
+    document.querySelector(`[role="${role}"][data-state="open"]`),
+  );
 }
 
 /**
  * Global keyboard shortcuts hook.
  *
  * Attaches a keydown listener on mount and cleans up on unmount.
- * Shortcuts are disabled when the user is focused in a text input.
+ * Shortcuts are disabled while typing and while a dialog, drawer or menu is open. Those
+ * close themselves on Escape, one at a time, so there is no shortcut for that.
  *
  * Shortcuts:
  * - Cmd/Ctrl+K → toggle search
@@ -27,39 +31,29 @@ export interface KeyboardShortcutsState {
  * - A → agenda view
  * - ← / → → navigate prev/next
  * - . or Home → go to today
- * - Escape → close any open modal/drawer/popover
  * - ? → show keyboard shortcuts help
  * - Shift+Enter/Space → pick up focused event for keyboard move
  */
 export function useKeyboardShortcuts(onToggleShortcutsHelp: () => void) {
-  const { setView, navigate, toggleTaskPanel } = useCalendarStore();
-  const { toggleSearch, openEventDrawer, closeAll, searchOpen } = useUIStore();
+  const setView = useCalendarStore((s) => s.setView);
+  const navigate = useCalendarStore((s) => s.navigate);
+  const toggleTaskPanel = useCalendarStore((s) => s.toggleTaskPanel);
+  const toggleSearch = useUIStore((s) => s.toggleSearch);
+  const openEventDrawer = useUIStore((s) => s.openEventDrawer);
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
       const isMeta = e.metaKey || e.ctrlKey;
 
       // Cmd/Ctrl+K → search (always active, even when typing)
-      if (isMeta && e.key === 'k') {
+      if (isMeta && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         toggleSearch();
         return;
       }
 
-      // Escape → close everything (always active)
-      if (e.key === 'Escape') {
-        // Don't prevent default — let modals/dialogs handle their own close
-        // But close any open UI state
-        if (searchOpen) {
-          toggleSearch();
-          return;
-        }
-        closeAll();
-        return;
-      }
-
-      // Skip all other shortcuts when typing in an input
-      if (isTypingInInput()) return;
+      // Something closer to the focus may have used the key already
+      if (e.defaultPrevented || isTypingInInput() || isOverlayOpen()) return;
 
       // Shift+Enter/Space → pick up the focused event for keyboard DnD
       if (e.shiftKey && (e.key === 'Enter' || e.key === ' ')) {
@@ -144,14 +138,5 @@ export function useKeyboardShortcuts(onToggleShortcutsHelp: () => void) {
 
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [
-    setView,
-    navigate,
-    toggleTaskPanel,
-    toggleSearch,
-    openEventDrawer,
-    closeAll,
-    searchOpen,
-    onToggleShortcutsHelp,
-  ]);
+  }, [setView, navigate, toggleTaskPanel, toggleSearch, openEventDrawer, onToggleShortcutsHelp]);
 }

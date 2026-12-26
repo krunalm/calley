@@ -1,9 +1,19 @@
-import rruleLib from 'rrule';
-
 import { AppError } from '../lib/errors';
 import { logger } from '../lib/logger';
+import {
+  buildRruleString,
+  endRuleBefore,
+  forEachOccurrenceDay,
+  MAX_COUNT,
+  MAX_INTERVAL,
+  occurrenceStart,
+  parseRecurrenceRule,
+  parseRruleParts,
+  shiftRuleDays,
+} from '../lib/recurrence-rule';
+import { fromWall, localDay, toWall } from '../lib/zoned-time';
 
-const { RRule } = rruleLib;
+import type { RecurrenceRule } from '../lib/recurrence-rule';
 
 // ─── Types ──────────────────────────────────────────────────────────
 
@@ -24,6 +34,8 @@ export interface RecurrableEvent {
   color: string | null;
   visibility: string;
   rrule: string | null;
+  /** IANA zone the series repeats in; null/absent for one-offs (treated as UTC). */
+  timezone?: string | null;
   exDates: string[];
   recurringEventId: string | null;
   originalDate: string | null;
@@ -62,6 +74,8 @@ export interface RecurrableTask {
   status: string;
   completedAt: string | null;
   rrule: string | null;
+  /** IANA zone the series repeats in; null/absent for one-offs (treated as UTC). */
+  timezone?: string | null;
   exDates: string[];
   recurringTaskId: string | null;
   originalDate: string | null;
@@ -76,6 +90,14 @@ export interface ExpandedTaskInstance extends RecurrableTask {
   instanceDate: string;
 }
 
+/** What defines when a series happens, as stored on its parent row. */
+export interface SeriesDefinition {
+  rrule: string;
+  start: Date;
+  timezone: string | null;
+  exDates?: Date[] | null;
+}
+
 // ─── Constants ──────────────────────────────────────────────────────
 
 const MAX_INSTANCES_PER_SERIES = 1000;
@@ -88,42 +110,35 @@ const MAX_INSTANCES_PER_SERIES = 1000;
  */
 const MAX_INSTANCES_PER_RESPONSE = 2000;
 
+/**
+ * Longest a single listing may spend expanding, in ms. Each series is already
+ * bounded; this bounds a user who owns thousands of them, because expansion runs
+ * on the one thread that serves everybody.
+ */
+const MAX_EXPANSION_MS = 2000;
+
+/** How far ahead to look for a series' next occurrence. */
+const LOOKAHEAD_DAYS = 366 * 50;
+
 // ─── Service ────────────────────────────────────────────────────────
 
 export class RecurrenceService {
   /**
-   * Terminate a recurring series by adding an UNTIL clause just before splitDate.
-   * Removes any existing UNTIL or COUNT from the RRULE and appends a new UNTIL.
-   * Used by both event and task services when splitting a "following" series.
-   *
-   * The rule is parsed into parts and reassembled rather than edited by regex:
-   * string surgery produced a leading-semicolon rule (`;FREQ=DAILY;UNTIL=…`)
-   * for valid rules whose parts were ordered differently (e.g. `COUNT=5;FREQ=DAILY`),
-   * which rrule.js then refuses to parse.
+   * Terminate a series so its last possible occurrence is on the local day before
+   * `splitDate`. Removes any existing UNTIL or COUNT. Used by both event and task
+   * services when splitting or truncating a series.
    */
-  terminateSeriesAt(rrule: string, splitDate: Date): string {
-    const untilDate = new Date(splitDate.getTime() - 1);
-    const untilStr = untilDate
-      .toISOString()
-      .replace(/[-:]/g, '')
-      .replace(/\.\d{3}/, '');
-
-    const parts = parseRruleParts(rrule);
-    parts.delete('UNTIL');
-    parts.delete('COUNT');
-    parts.set('UNTIL', untilStr);
-    return buildRruleString(parts);
+  terminateSeriesAt(rrule: string, splitDate: Date, timezone: string | null = 'UTC'): string {
+    const tz = timezone ?? 'UTC';
+    return endRuleBefore(rrule, localDay(splitDate.getTime(), tz), tz);
   }
 
   /**
    * Split a recurrence rule at splitDate into the rule the ORIGINAL series
    * should keep and the rule the NEW tail series should carry.
    *
-   * The head is the original series terminated just before the split (UNTIL).
-   * The tail is where a naive copy used to duplicate the occurrence budget: a
-   * `COUNT=10` series split at occurrence #6 ended up as 15 total occurrences
-   * (5 in the head + a tail that restarted the counter at 10). Instead the
-   * tail keeps only the occurrences the original rule had left: `COUNT = 10 - 5`.
+   * The tail keeps only the occurrences the original rule had left: a `COUNT=10`
+   * series split at occurrence #6 is 5 in the head and `COUNT=5` in the tail.
    *
    * Returns `tail: null` when the split date lies at or after the series end —
    * there is nothing to hand to the new series.
@@ -132,42 +147,21 @@ export class RecurrenceService {
     rrule: string,
     dtstart: Date,
     splitDate: Date,
+    timezone: string | null = 'UTC',
   ): { head: string; tail: string | null } {
-    const head = this.terminateSeriesAt(rrule, splitDate);
+    const tz = timezone ?? 'UTC';
+    const head = this.terminateSeriesAt(rrule, splitDate, tz);
+    const rule = this.parse(rrule);
+    if (rule.count === null) return { head, tail: rrule };
 
-    const parts = parseRruleParts(rrule);
-    const countStr = parts.get('COUNT');
-    if (countStr === undefined) {
-      // Open-ended or UNTIL-bounded series: the tail is a verbatim copy; its
-      // new dtstart (the split occurrence) is what re-anchors it in time.
-      return { head, tail: rrule };
-    }
-
-    const count = Number(countStr);
-    if (!Number.isInteger(count) || count <= 0) {
-      return { head, tail: rrule };
-    }
-
-    // Occurrences the head has consumed: those strictly before the split date.
     let consumed = 0;
-    try {
-      const parsed = RRule.fromString(rrule);
-      const base = new RRule({ ...parsed.origOptions, dtstart });
-      consumed = base.between(dtstart, new Date(splitDate.getTime() - 1), true).length;
-    } catch (err) {
-      // The rule was already validated on write, so this is a defensive path —
-      // preserve the old behaviour (copy verbatim) rather than guessing a count.
-      logger.warn(
-        { err, rrule, splitDate: splitDate.toISOString() },
-        'Could not count occurrences before a series split; keeping original COUNT on the tail',
-      );
-      return { head, tail: rrule };
-    }
+    const splitDay = localDay(splitDate.getTime(), tz);
+    forEachOccurrenceDay(rule, dtstart, tz, -Infinity, splitDay - 1, () => {
+      consumed++;
+    });
 
-    const remaining = count - consumed;
-    if (remaining <= 0) {
-      return { head, tail: null };
-    }
+    const remaining = rule.count - consumed;
+    if (remaining <= 0) return { head, tail: null };
 
     const tailParts = parseRruleParts(rrule);
     tailParts.set('COUNT', String(remaining));
@@ -175,13 +169,185 @@ export class RecurrenceService {
   }
 
   /**
+   * Whether the series has an occurrence on the local day of `date`. Ignores
+   * exDates: a deleted occurrence is still a position in the series.
+   */
+  hasOccurrenceOn(series: SeriesDefinition, date: Date): boolean {
+    const tz = series.timezone ?? 'UTC';
+    const day = localDay(date.getTime(), tz);
+    let found = false;
+    forEachOccurrenceDay(this.parse(series.rrule), series.start, tz, day, day, () => {
+      found = true;
+      return false;
+    });
+    return found;
+  }
+
+  /**
+   * What precedes `date` in the series: `none` when it is the first occurrence,
+   * `excluded` when every earlier one has been deleted, `some` otherwise.
+   */
+  occurrencesBefore(series: SeriesDefinition, date: Date): 'none' | 'excluded' | 'some' {
+    const tz = series.timezone ?? 'UTC';
+    const excluded = this.dayKeys(series.exDates ?? [], tz);
+    const lastDay = localDay(date.getTime(), tz) - 1;
+    let result: 'none' | 'excluded' | 'some' = 'none';
+    forEachOccurrenceDay(this.parse(series.rrule), series.start, tz, -Infinity, lastDay, (day) => {
+      result = excluded.has(day) ? 'excluded' : 'some';
+      return result === 'excluded';
+    });
+    return result;
+  }
+
+  /**
+   * The first occurrence that actually starts after `after`, honouring deleted
+   * occurrences and ones that were individually moved, along with the override
+   * that applies to it. Null when the series is over.
+   */
+  nextOccurrence(
+    series: SeriesDefinition,
+    exceptions: ExceptionOverride[],
+    after: Date,
+  ): { start: Date; override: ExceptionOverride | null } | null {
+    const tz = series.timezone ?? 'UTC';
+    const rule = this.parse(series.rrule);
+    const excluded = this.dayKeys(series.exDates ?? [], tz);
+    const afterMs = after.getTime();
+    let nextMs = Infinity;
+    let nextOverride: ExceptionOverride | null = null;
+
+    const overridesByDay = new Map<number, ExceptionOverride>();
+    for (const exception of exceptions) {
+      const day = localDay(Date.parse(exception.originalDate), tz);
+      overridesByDay.set(day, exception);
+      const { startAt } = exception.overrides;
+      if (typeof startAt !== 'string') continue;
+      const startMs = Date.parse(startAt);
+      if (startMs <= afterMs || startMs >= nextMs || excluded.has(day)) continue;
+      if (this.hasOccurrenceOn(series, new Date(exception.originalDate))) {
+        nextMs = startMs;
+        nextOverride = exception;
+      }
+    }
+
+    const fromDay = localDay(afterMs, tz);
+    forEachOccurrenceDay(rule, series.start, tz, fromDay, fromDay + LOOKAHEAD_DAYS, (day) => {
+      const override = overridesByDay.get(day) ?? null;
+      if (excluded.has(day) || override?.overrides.startAt !== undefined) return true;
+      const startMs = occurrenceStart(series.start, tz, day);
+      if (startMs <= afterMs) return true;
+      if (startMs < nextMs) {
+        nextMs = startMs;
+        nextOverride = override;
+      }
+      return false;
+    });
+
+    return nextMs === Infinity ? null : { start: new Date(nextMs), override: nextOverride };
+  }
+
+  /**
+   * The occurrence of a recurring task a to-do list should show at `now`: the latest
+   * one due by today if it is still open, otherwise the next one. Older missed ones
+   * are not stacked up — a neglected daily task is one item, not hundreds. Null when
+   * nothing is left to do.
+   */
+  currentOccurrence(series: SeriesDefinition, now: Date): Date | null {
+    const tz = series.timezone ?? 'UTC';
+    const rule = this.parse(series.rrule);
+    const excluded = this.dayKeys(series.exDates ?? [], tz);
+    const today = localDay(now.getTime(), tz);
+
+    const lastIn = (from: number, to: number, accept: (day: number) => boolean) => {
+      let last: number | null = null;
+      forEachOccurrenceDay(rule, series.start, tz, from, to, (day) => {
+        if (accept(day)) last = day;
+      });
+      return last as number | null;
+    };
+
+    // The past year almost always has the answer; only sparse rules need more.
+    let day = lastIn(today - 366, today, () => true) ?? lastIn(-Infinity, today, () => true);
+    if (day === null || excluded.has(day)) {
+      day = null;
+      forEachOccurrenceDay(rule, series.start, tz, today + 1, today + LOOKAHEAD_DAYS, (d) => {
+        if (excluded.has(d)) return true;
+        day = d;
+        return false;
+      });
+      // Nothing ahead: fall back to whatever was missed before the series ended.
+      day ??= lastIn(-Infinity, today, (d) => !excluded.has(d));
+    }
+    return day === null ? null : new Date(occurrenceStart(series.start, tz, day));
+  }
+
+  /**
+   * One occurrence of a recurring event as the user sees it, with its own edits
+   * applied. Null when `date` is not (or no longer) an occurrence of the series.
+   */
+  getInstance(
+    parent: RecurrableEvent,
+    exceptions: ExceptionOverride[],
+    date: Date,
+  ): ExpandedInstance | null {
+    const tz = parent.timezone ?? 'UTC';
+    const day = localDay(date.getTime(), tz);
+    const override = exceptions.find((e) => localDay(Date.parse(e.originalDate), tz) === day);
+    const startAt = override?.overrides.startAt;
+    const at =
+      typeof startAt === 'string'
+        ? Date.parse(startAt)
+        : occurrenceStart(new Date(parent.startAt), tz, day);
+
+    const nearby = this.expandRecurringEvents(
+      [parent],
+      new Date(at - 1).toISOString(),
+      new Date(at + 1).toISOString(),
+      exceptions,
+    );
+    const match = nearby.find(
+      (e): e is ExpandedInstance =>
+        'instanceDate' in e && localDay(Date.parse(e.instanceDate), tz) === day,
+    );
+    return match ?? null;
+  }
+
+  /**
+   * Work out how a series changes when the occurrence at `from` is moved to `to`
+   * and the rest of the series is meant to follow.
+   *
+   * The move is applied as a change of local calendar day and time of day, so it
+   * means the same on both sides of a DST change. `rrule` has its weekdays / month
+   * days moved along; `dayDelta` is how far recorded exDates and overrides have to
+   * move to keep pointing at the same occurrences (0 when the rule stays put).
+   */
+  moveSeries(
+    series: SeriesDefinition,
+    from: Date,
+    to: Date,
+  ): { start: Date; rrule: string; dayDelta: number } {
+    const tz = series.timezone ?? 'UTC';
+    const wallDelta = toWall(to.getTime(), tz) - toWall(from.getTime(), tz);
+    const start = new Date(fromWall(toWall(series.start.getTime(), tz) + wallDelta, tz));
+    const dayDelta = localDay(to.getTime(), tz) - localDay(from.getTime(), tz);
+
+    this.parse(series.rrule);
+    const rrule = shiftRuleDays(series.rrule, series.start, tz, dayDelta);
+    return rrule === null
+      ? { start, rrule: series.rrule, dayDelta: 0 }
+      : { start, rrule, dayDelta };
+  }
+
+  /**
    * Expand recurring events into individual instances within a date range.
    *
    * Flow:
    * 1. Separate recurring parents from non-recurring events.
-   * 2. For each parent, use rrule.js to generate occurrence dates within [start, end].
+   * 2. For each parent, generate the occurrences overlapping [start, end) in the
+   *    series' own timezone.
    * 3. Subtract exDates (excluded occurrences).
-   * 4. Apply exception overrides (per-instance modifications).
+   * 4. Apply exception overrides (per-instance modifications), including those
+   *    that move an occurrence into the window from outside it.
    * 5. Return combined list of non-recurring events + expanded instances.
    */
   expandRecurringEvents(
@@ -194,13 +360,18 @@ export class RecurrenceService {
     const endDate = new Date(end);
     const result: (RecurrableEvent | ExpandedInstance)[] = [];
 
-    // Build a lookup of exceptions by parent ID + original date
-    const exceptionMap = this.buildExceptionMap(exceptions);
+    const exceptionsByParent = new Map<string, ExceptionOverride[]>();
+    for (const exception of exceptions) {
+      const list = exceptionsByParent.get(exception.recurringEventId);
+      if (list) list.push(exception);
+      else exceptionsByParent.set(exception.recurringEventId, [exception]);
+    }
 
     // Global budget across every series in the response. Truncation is logged
     // loudly: it means the response is silently incomplete and the client
     // should narrow its window.
     let budgetRemaining = MAX_INSTANCES_PER_RESPONSE;
+    const deadline = performance.now() + MAX_EXPANSION_MS;
 
     for (const event of events) {
       if (!event.rrule || event.recurringEventId !== null) {
@@ -210,11 +381,16 @@ export class RecurrenceService {
       }
 
       if (budgetRemaining === 0) continue;
+      if (performance.now() > deadline) {
+        logger.warn({ userId: event.userId }, 'Event expansion ran out of time; listing truncated');
+        budgetRemaining = 0;
+        continue;
+      }
       const instances = this.expandSingleSeries(
         event,
         startDate,
         endDate,
-        exceptionMap,
+        exceptionsByParent.get(event.id) ?? [],
         Math.min(MAX_INSTANCES_PER_SERIES, budgetRemaining),
       );
       budgetRemaining -= instances.length;
@@ -239,8 +415,7 @@ export class RecurrenceService {
    *    standalone tasks, and this expansion only has to avoid double-listing
    *    the excluded occurrences. The exDate set is the source of truth.
    *
-   * Parents without a due date cannot anchor an RRULE (rrule.js needs a
-   * dtstart); they are passed through untouched.
+   * Parents without a due date cannot anchor a rule; they are passed through untouched.
    */
   expandRecurringTasks(
     tasks: RecurrableTask[],
@@ -254,6 +429,7 @@ export class RecurrenceService {
     const result: (RecurrableTask | ExpandedTaskInstance)[] = [];
 
     let budgetRemaining = MAX_INSTANCES_PER_RESPONSE;
+    const deadline = performance.now() + MAX_EXPANSION_MS;
 
     for (const task of tasks) {
       // Exception rows and one-offs are included as-is by the caller.
@@ -269,27 +445,25 @@ export class RecurrenceService {
       }
 
       if (budgetRemaining === 0) continue;
-      const dueAt = new Date(task.dueAt);
-
-      let rrule: InstanceType<typeof RRule>;
-      try {
-        rrule = RRule.fromString(task.rrule);
-      } catch (err) {
-        logger.warn(
-          { taskId: task.id, rrule: task.rrule, error: err },
-          'Failed to parse RRULE for task, skipping expansion',
-        );
+      if (performance.now() > deadline) {
+        logger.warn({ userId: task.userId }, 'Task expansion ran out of time; listing truncated');
+        budgetRemaining = 0;
         continue;
       }
 
-      const rule = new RRule({ ...rrule.origOptions, dtstart: dueAt });
-      const excluded = new Set(task.exDates.map((d) => Math.floor(Date.parse(d) / 1000)));
+      const rule = this.parseStoredRule(task.rrule, { taskId: task.id });
+      if (!rule) continue;
+
+      const dueAt = new Date(task.dueAt);
+      const tz = task.timezone ?? 'UTC';
+      const excluded = this.dayKeys(task.exDates, tz);
+      const limit = Math.min(MAX_INSTANCES_PER_SERIES, budgetRemaining);
       let expanded = 0;
-      rule.between(startDate, endDate, true, (date) => {
-        if (expanded >= budgetRemaining) return false;
-        const seconds = Math.floor(date.getTime() / 1000);
-        const occurrenceMs = seconds * 1000;
-        if (occurrenceMs < startMs || occurrenceMs >= endMs || excluded.has(seconds)) return true;
+
+      forEachOccurrenceDay(rule, dueAt, tz, localDay(startMs, tz), localDay(endMs, tz), (day) => {
+        if (expanded >= limit) return false;
+        const occurrenceMs = occurrenceStart(dueAt, tz, day);
+        if (occurrenceMs < startMs || occurrenceMs >= endMs || excluded.has(day)) return true;
         const instanceDate = new Date(occurrenceMs).toISOString();
         result.push({
           ...task,
@@ -308,66 +482,82 @@ export class RecurrenceService {
   }
 
   /**
-   * Validate an RRULE string by parsing it with rrule.js.
-   * Throws AppError(422, 'INVALID_RRULE') if the string is invalid.
+   * Validate an RRULE before it is stored. Pass the series start to also require
+   * that the rule produces at least one occurrence.
+   * Throws AppError(422, 'INVALID_RRULE') if the rule is not usable.
    */
-  validateRrule(rruleStr: string): void {
-    // Basic structural checks
-    if (!rruleStr.includes('FREQ=')) {
-      throw new AppError(422, 'INVALID_RRULE', 'Invalid recurrence rule: missing FREQ');
+  validateRrule(rrule: string, start?: Date, timezone: string | null = 'UTC'): void {
+    const reject = (reason: string) =>
+      new AppError(422, 'INVALID_RRULE', `Invalid recurrence rule: ${reason}`);
+    const rule = this.parse(rrule);
+
+    if (rule.interval > MAX_INTERVAL) throw reject(`INTERVAL must be at most ${MAX_INTERVAL}`);
+    if (rule.count !== null && rule.count > MAX_COUNT) {
+      throw reject(`COUNT must be at most ${MAX_COUNT}`);
+    }
+    if (rule.count !== null && rule.until !== null) {
+      throw reject('COUNT and UNTIL cannot be combined');
     }
 
-    const validFreqs = ['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY'];
-    const freqMatch = rruleStr.match(/FREQ=(\w+)/);
-    if (!freqMatch || !validFreqs.includes(freqMatch[1])) {
-      throw new AppError(422, 'INVALID_RRULE', 'Invalid recurrence rule: invalid FREQ value');
-    }
-
-    // Attempt to parse with rrule.js for full validation
-    try {
-      RRule.fromString(rruleStr);
-    } catch {
-      throw new AppError(422, 'INVALID_RRULE', 'Invalid recurrence rule: failed to parse');
-    }
+    if (!start) return;
+    const tz = timezone ?? 'UTC';
+    const startDay = localDay(start.getTime(), tz);
+    let occurs = false;
+    forEachOccurrenceDay(rule, start, tz, startDay, startDay + LOOKAHEAD_DAYS, () => {
+      occurs = true;
+      return false;
+    });
+    if (!occurs) throw reject('it never produces an occurrence');
   }
 
   // ─── Private Helpers ────────────────────────────────────────────────
 
   /**
-   * Build a lookup map of exception overrides keyed by `parentId::originalDateISO`.
+   * Local calendar days covered by a list of recorded occurrence dates.
+   *
+   * Occurrences are identified by day, not by timestamp: a series has at most one
+   * per day, and a recorded timestamp stops matching as soon as the series' time of
+   * day changes — which used to bring deleted occurrences back and drop edits.
    */
-  private buildExceptionMap(exceptions: ExceptionOverride[]): Map<string, ExceptionOverride> {
-    const map = new Map<string, ExceptionOverride>();
-    for (const exc of exceptions) {
-      const key = this.exceptionKey(exc.recurringEventId, exc.originalDate);
-      map.set(key, exc);
-    }
-    return map;
+  private dayKeys(dates: (string | Date)[], timezone: string): Set<number> {
+    return new Set(dates.map((d) => localDay(new Date(d).getTime(), timezone)));
   }
 
-  private exceptionKey(parentId: string, originalDate: string | Date): string {
-    // Use epoch seconds for unique keying — truncate milliseconds to avoid
-    // precision mismatches between rrule.js expansion and DB-stored dates.
-    const d = new Date(originalDate);
-    d.setMilliseconds(0);
-    return `${parentId}::${d.toISOString()}`;
+  /** Parse a rule on behalf of a request that cannot proceed without it. */
+  private parse(rrule: string): RecurrenceRule {
+    try {
+      return parseRecurrenceRule(rrule);
+    } catch (err) {
+      const reason = (err as Error).message;
+      throw new AppError(422, 'INVALID_RRULE', `Invalid recurrence rule: ${reason}`);
+    }
+  }
+
+  /** Parse a rule read from the database, where a bad one must not fail the listing. */
+  private parseStoredRule(rrule: string, context: object): RecurrenceRule | null {
+    try {
+      return parseRecurrenceRule(rrule);
+    } catch (err) {
+      logger.warn({ ...context, rrule, error: err }, 'Unsupported RRULE, skipping expansion');
+      return null;
+    }
   }
 
   /**
-   * Expand a single recurring event into instances within [start, end].
+   * Expand a single recurring event into instances overlapping [start, end).
    */
   private expandSingleSeries(
     parent: RecurrableEvent,
     start: Date,
     end: Date,
-    exceptionMap: Map<string, ExceptionOverride>,
+    exceptions: ExceptionOverride[],
     limit: number,
   ): ExpandedInstance[] {
-    const eventStartAt = new Date(parent.startAt);
-    const eventEndAt = new Date(parent.endAt);
-    const rawDuration = eventEndAt.getTime() - eventStartAt.getTime();
+    const tz = parent.timezone ?? 'UTC';
+    const parentStart = new Date(parent.startAt);
+    const parentEnd = new Date(parent.endAt);
+    const rawDuration = parentEnd.getTime() - parentStart.getTime();
 
-    // Guard against negative duration (endAt < startAt on parent)
     if (rawDuration < 0) {
       logger.warn(
         { eventId: parent.id, startAt: parent.startAt, endAt: parent.endAt },
@@ -375,26 +565,50 @@ export class RecurrenceService {
       );
     }
     const duration = Math.max(0, rawDuration);
+    // An all-day event covers calendar days, which are 23 or 25 hours long around
+    // DST changes; a timed one lasts a fixed amount of time.
+    const wallDuration = Math.max(
+      0,
+      toWall(parentEnd.getTime(), tz) - toWall(parentStart.getTime(), tz),
+    );
+    const endOf = (startMs: number) =>
+      parent.isAllDay ? fromWall(toWall(startMs, tz) + wallDuration, tz) : startMs + duration;
 
-    let rrule: InstanceType<typeof RRule>;
-    try {
-      rrule = RRule.fromString(parent.rrule!);
-    } catch (err) {
-      logger.warn(
-        { eventId: parent.id, rrule: parent.rrule, error: err },
-        'Failed to parse RRULE for event, skipping expansion',
-      );
-      return [];
-    }
+    const rule = this.parseStoredRule(parent.rrule!, { eventId: parent.id });
+    if (!rule) return [];
 
-    const rule = new RRule({ ...rrule.origOptions, dtstart: eventStartAt });
-    const excluded = new Set(parent.exDates.map((d) => Math.floor(Date.parse(d) / 1000)));
-    const windowStart = new Date(start.getTime() - duration);
     const startMs = start.getTime();
     const endMs = end.getTime();
-    const instances: ExpandedInstance[] = [];
+    const overlaps = (from: number, to: number) => from < endMs && to > startMs;
 
-    rule.between(windowStart, end, true, (date) => {
+    const excluded = this.dayKeys(parent.exDates, tz);
+    const overridesByDay = new Map<number, ExceptionOverride>();
+    for (const exception of exceptions) {
+      overridesByDay.set(localDay(Date.parse(exception.originalDate), tz), exception);
+    }
+
+    const instances: ExpandedInstance[] = [];
+    const addInstance = (day: number, override: ExceptionOverride | undefined) => {
+      const occurrenceMs = occurrenceStart(parentStart, tz, day);
+      const instanceDate = new Date(occurrenceMs).toISOString();
+      const base: ExpandedInstance = {
+        ...parent,
+        startAt: instanceDate,
+        endAt: new Date(endOf(occurrenceMs)).toISOString(),
+        isRecurringInstance: true,
+        instanceDate,
+      };
+      const instance = override ? this.applyOverrides(base, override, duration) : base;
+      if (overlaps(Date.parse(instance.startAt), Date.parse(instance.endAt))) {
+        instances.push(instance);
+      }
+    };
+
+    // A day of slack on the left covers all-day events stretched by a DST change.
+    const fromDay = localDay(startMs - duration, tz) - 1;
+    const toDay = localDay(endMs, tz);
+
+    forEachOccurrenceDay(rule, parentStart, tz, fromDay, toDay, (day) => {
       if (instances.length >= limit) {
         logger.warn(
           { eventId: parent.id },
@@ -402,58 +616,30 @@ export class RecurrenceService {
         );
         return false;
       }
-      const occurrence = new Date(date);
-      // Truncate before deriving the end, not after. `instanceDate` is
-      // millisecond-truncated to match how exception dates are keyed, so
-      // computing the end from the untruncated value stretched every instance
-      // by whatever sub-second remainder dtstart carried.
-      occurrence.setMilliseconds(0);
-      const occurrenceMs = occurrence.getTime();
-      const instanceEndMs = occurrenceMs + duration;
-
-      // Filter to only occurrences that actually overlap the requested range:
-      // occurrence starts before range end AND occurrence+duration ends after range start
-      if (occurrenceMs >= endMs || instanceEndMs <= startMs) {
-        return true;
-      }
-
-      const instanceDate = occurrence.toISOString();
-
-      if (excluded.has(occurrenceMs / 1000)) {
-        return true;
-      }
-
-      // Calculate instance start and end based on occurrence date
-      const instanceStart = occurrence;
-      const instanceEnd = new Date(instanceEndMs);
-
-      // Build the base instance
-      let instance: ExpandedInstance = {
-        ...parent,
-        startAt: instanceStart.toISOString(),
-        endAt: instanceEnd.toISOString(),
-        isRecurringInstance: true,
-        instanceDate,
-      };
-
-      // Apply exception overrides if any
-      const exceptionKey = this.exceptionKey(parent.id, instanceDate);
-      const exception = exceptionMap.get(exceptionKey);
-      if (exception) {
-        instance = this.applyOverrides(instance, exception, duration);
-
-        // Re-check overlap after overrides — overrides can move the instance
-        // outside (or inside) the query window
-        const overriddenStartMs = new Date(instance.startAt).getTime();
-        const overriddenEndMs = new Date(instance.endAt).getTime();
-        if (overriddenStartMs >= endMs || overriddenEndMs <= startMs) {
-          return true;
-        }
-      }
-
-      instances.push(instance);
+      if (!excluded.has(day)) addInstance(day, overridesByDay.get(day));
       return true;
     });
+
+    // Occurrences whose own day is outside the window but which were moved into it.
+    for (const [day, override] of overridesByDay) {
+      if (instances.length >= limit) break;
+      if ((day >= fromDay && day <= toDay) || excluded.has(day)) continue;
+      const { startAt, endAt } = override.overrides;
+      if (startAt === undefined && endAt === undefined) continue;
+
+      const before = instances.length;
+      addInstance(day, override);
+      if (instances.length === before) continue;
+
+      // Checked last because it is the expensive part and rarely reached: the
+      // rule may have changed since the edit and no longer include this day.
+      let occurs = false;
+      forEachOccurrenceDay(rule, parentStart, tz, day, day, () => {
+        occurs = true;
+        return false;
+      });
+      if (!occurs) instances.pop();
+    }
 
     return instances;
   }
@@ -509,36 +695,6 @@ export class RecurrenceService {
 
     return result;
   }
-}
-
-// ─── RRULE string helpers ────────────────────────────────────────────
-
-/**
- * Parse an RRULE string into an ordered map of its parts.
- *
- * Tolerates the optional `RRULE:` prefix, surrounding whitespace, and empty
- * segments, so rules written by hand or by other clients do not have to be in
- * the exact shape this app produces.
- */
-function parseRruleParts(rrule: string): Map<string, string> {
-  const stripped = rrule.replace(/^RRULE:/i, '').trim();
-  const parts = new Map<string, string>();
-
-  for (const chunk of stripped.split(';')) {
-    const trimmed = chunk.trim();
-    if (!trimmed) continue;
-
-    const eq = trimmed.indexOf('=');
-    if (eq === -1) continue;
-
-    parts.set(trimmed.slice(0, eq).trim().toUpperCase(), trimmed.slice(eq + 1).trim());
-  }
-
-  return parts;
-}
-
-function buildRruleString(parts: Map<string, string>): string {
-  return [...parts.entries()].map(([key, value]) => `${key}=${value}`).join(';');
 }
 
 export const recurrenceService = new RecurrenceService();

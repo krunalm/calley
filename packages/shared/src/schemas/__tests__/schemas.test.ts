@@ -376,6 +376,16 @@ describe('Auth Schemas', () => {
     it('should reject empty password', () => {
       expect(() => deleteAccountSchema.parse({ password: '' })).toThrow();
     });
+
+    it('should accept an email address instead, whatever its case', () => {
+      expect(deleteAccountSchema.parse({ confirmEmail: ' Ada@Example.com ' })).toEqual({
+        confirmEmail: 'ada@example.com',
+      });
+    });
+
+    it('should reject a request that confirms nothing', () => {
+      expect(() => deleteAccountSchema.parse({})).toThrow();
+    });
   });
 });
 

@@ -161,6 +161,16 @@ describe('task query bounds', () => {
     expect(result.success).toBe(true);
   });
 
+  it('reads comma-separated statuses and priorities, and refuses unknown ones', () => {
+    expect(listTasksQuerySchema.parse({ status: 'todo,in_progress', priority: 'high' })).toEqual({
+      status: ['todo', 'in_progress'],
+      priority: ['high'],
+      sort: 'sort_order',
+    });
+    expect(listTasksQuerySchema.safeParse({ status: 'todo,archived' }).success).toBe(false);
+    expect(listTasksQuerySchema.safeParse({ priority: 'urgent' }).success).toBe(false);
+  });
+
   it('accepts a filter with only one bound', () => {
     expect(listTasksQuerySchema.safeParse({ dueStart: '2026-03-01T00:00:00.000Z' }).success).toBe(
       true,

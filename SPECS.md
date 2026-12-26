@@ -381,7 +381,7 @@ Implemented via Redis sliding window (`rate-limit.middleware.ts`):
 | `POST /auth/login`                | 5 attempts      | 15 minutes | IP address |
 | `POST /auth/signup`               | 3 requests      | 1 hour     | IP address |
 | `POST /auth/forgot-password`      | 3 requests      | 1 hour     | IP address |
-| `POST /auth/reset-password`       | 5 requests      | 1 hour     | IP + token |
+| `POST /auth/reset-password`       | 5 requests      | 1 hour     | IP address |
 | Whole API                         | 100 requests    | 1 minute   | IP address |
 | Password change, account deletion | 5 attempts      | 15 minutes | User ID    |
 | Individual reads / writes         | 30–120 requests | 1 minute   | User ID    |
@@ -417,7 +417,7 @@ When rate limited, respond with `429 Too Many Requests` and `Retry-After` header
 - All request bodies, query params, and path params validated via Zod schemas (defined in `packages/shared`).
 - String fields have maximum length constraints.
 - HTML content from Tiptap rich text editor is sanitized with DOMPurify (server-side via `isomorphic-dompurify`) before storage. Only `<b>`, `<i>`, `<em>`, `<strong>`, `<a>`, `<p>`, `<br>`, `<ul>`, `<ol>`, `<li>` tags allowed.
-- RRULE strings validated against RFC 5545 syntax before storage.
+- RRULE strings are parsed against an allow-list before storage: `FREQ` daily to yearly, `INTERVAL` 1–99 and other bounded values, no control characters. Rules that never occur are refused.
 - Color values validated as hex format (`/^#[0-9a-fA-F]{6}$/`).
 - Email addresses validated with Zod email + normalized to lowercase.
 - Timezone strings validated against IANA timezone database.
@@ -500,7 +500,7 @@ A **Task** is a to-do item optionally anchored to a date with no fixed end time.
 - **Title** — required, max 200 characters.
 - **Due date** — optional.
 - **Due time** — optional (if set, shows in day/week time grid as a marker).
-- **Description** — optional plain text, max 2,000 characters.
+- **Description** — optional plain text, max 5,000 characters.
 - **Priority** — `none` / `low` / `medium` / `high`. Default: `none`.
 - **Status** — `todo` / `in_progress` / `done`. Default: `todo`.
 - **Calendar category** — required, defaults to user's default category.
@@ -511,7 +511,7 @@ A **Task** is a to-do item optionally anchored to a date with no fixed end time.
 
 - Check off (mark complete) directly from any calendar view or task panel. Sets `status: done` and `completedAt`.
 - Uncheck to reopen (sets `status: todo`, clears `completedAt`).
-- Drag to a different due date (month/week view).
+- Drag to a different due date, on the calendar or from the task panel.
 - Filter by priority, status, or date range.
 - Bulk complete / bulk delete (with confirmation dialog).
 
@@ -550,9 +550,11 @@ Both Events and Tasks support recurrence using **RFC 5545 RRULE**.
 
 **Recurrence Edit Scope (when editing a recurring item):**
 
-- **This event only** — creates a standalone exception; adds original date to parent's `exDates`.
+- **This event only** — stores an exception for that occurrence. (For a task, a standalone row, with the occurrence added to the parent's `exDates`.) The rule itself cannot be changed in this scope.
 - **This and all following events** — splits the series. Original series gets `UNTIL` set. New series created for the rest.
-- **All events in the series** — updates the parent record directly.
+- **All events in the series** — updates the parent record. New times are those of the edited occurrence, and the series moves by the same amount.
+
+Excluded and edited occurrences are identified by their local calendar day, so they survive a change of the series' time.
 
 **Display:**
 
@@ -562,7 +564,8 @@ Both Events and Tasks support recurrence using **RFC 5545 RRULE**.
 **Storage model:**
 
 - The parent record stores the RRULE string and base event data.
-- Instances are expanded on-the-fly server-side per query date range using `rrule.js`.
+- The parent also stores the IANA `timezone` the series repeats in. Local time and weekday are kept across DST.
+- Instances are expanded on-the-fly server-side per query date range, with a bounded amount of work for any rule (`lib/recurrence-rule.ts`).
 - Exceptions (single-instance edits) are stored as separate records with `recurringEventId` pointing to the parent and `originalDate` recording which occurrence they replace.
 
 ### 5.5 Calendar Management
@@ -689,6 +692,7 @@ type Event = {
 
   // Recurrence (parent event)
   rrule: string | null; // RFC 5545 RRULE string
+  timezone: string | null; // IANA timezone the series repeats in
   exDates: Date[]; // excluded occurrence dates
 
   // Recurrence (exception instance)
@@ -709,7 +713,7 @@ type Task = {
   userId: string;
   categoryId: string;
   title: string; // max 200 chars
-  description: string | null; // plain text, max 2000 chars
+  description: string | null; // sanitized HTML, max 5000 chars
   dueAt: Date | null; // full datetime in UTC, null = no due date
   priority: 'none' | 'low' | 'medium' | 'high';
   status: 'todo' | 'in_progress' | 'done';
@@ -717,6 +721,7 @@ type Task = {
 
   // Recurrence
   rrule: string | null;
+  timezone: string | null; // IANA timezone the series repeats in
   exDates: Date[];
   recurringTaskId: string | null;
   originalDate: Date | null;
@@ -738,8 +743,8 @@ type Reminder = {
   itemId: string;
   minutesBefore: number; // 0 = at time, 5, 15, 30, 60, 1440, or custom
   method: 'push' | 'email' | 'both';
-  triggerAt: Date; // computed: item start/due - minutesBefore
-  sentAt: Date | null; // null until delivered
+  triggerAt: Date; // computed: item start/due - minutesBefore; for a series, its next occurrence
+  sentAt: Date | null; // null until delivered; stays null while a series has occurrences left
   createdAt: Date;
 };
 ```
@@ -1087,7 +1092,6 @@ interface UIStore {
   openTaskDrawer: (opts?: Partial<UIStore['taskDrawer']>) => void;
   closeTaskDrawer: () => void;
   toggleSearch: () => void;
-  closeAll: () => void;
 }
 ```
 
@@ -1098,9 +1102,8 @@ export const queryKeys = {
   events: {
     all: ['events'] as const,
     range: (start: string, end: string) => ['events', 'range', start, end] as const,
-    detail: (id: string) => ['events', 'detail', id] as const,
-    occurrences: (id: string, start: string, end: string) =>
-      ['events', 'occurrences', id, start, end] as const,
+    // instanceDate selects one occurrence of a series
+    detail: (id: string, instanceDate?: string) => ['events', 'detail', id, instanceDate] as const,
   },
   tasks: {
     all: ['tasks'] as const,
@@ -1109,9 +1112,6 @@ export const queryKeys = {
   },
   categories: {
     all: ['categories'] as const,
-  },
-  reminders: {
-    byItem: (itemType: string, itemId: string) => ['reminders', itemType, itemId] as const,
   },
   search: {
     results: (query: string) => ['search', query] as const,
@@ -1236,23 +1236,25 @@ POST   /events
        → Create event. Body: EventCreateSchema.
        → Returns 201 + created event.
 
-GET    /events/:id
-       → Get single event by ID.
+GET    /events/:id?instanceDate=ISO
+       → Get single event by ID; with instanceDate, as it is on that occurrence.
 
-PATCH  /events/:id?scope=instance|following|all
-       → Update event. Scope required for recurring events.
+PATCH  /events/:id?scope=instance|following|all&instanceDate=ISO
+       → Update event. Scope and instanceDate (the original start of the occurrence)
+         required for recurring events. 422 if there is no such occurrence.
        → Body: EventUpdateSchema (partial).
 
-DELETE /events/:id?scope=instance|following|all
+DELETE /events/:id?scope=instance|following|all&instanceDate=ISO
        → Delete event. Scope required for recurring events.
        → Returns 204.
 
-POST   /events/:id/duplicate
-       → Duplicate event as a new standalone event.
+POST   /events/:id/duplicate?instanceDate=ISO
+       → Duplicate event, or the given occurrence, as a new standalone event.
        → Returns 201 + new event.
 
 GET    /events/:id/ics
-       → Export single event as .ics file.
+       → Export event as .ics file; a series with its timezone, exclusions and
+         edited occurrences.
        → Returns text/calendar content.
 ```
 
@@ -1260,7 +1262,8 @@ GET    /events/:id/ics
 
 ```
 GET    /tasks?status=todo,in_progress&priority=high,medium&due_start=ISO&due_end=ISO&sort=due_at
-       → Returns filtered task list.
+       → Returns filtered task list. With a date range, one entry per occurrence of a
+         recurring task; without, one entry for its current occurrence.
 
 POST   /tasks
        → Create task. Body: TaskCreateSchema.
@@ -1268,13 +1271,13 @@ POST   /tasks
 GET    /tasks/:id
        → Get single task.
 
-PATCH  /tasks/:id?scope=instance|following|all
+PATCH  /tasks/:id?scope=instance|following|all&instanceDate=ISO
        → Update task.
 
-DELETE /tasks/:id?scope=instance|following|all
+DELETE /tasks/:id?scope=instance|following|all&instanceDate=ISO
        → Delete task.
 
-PATCH  /tasks/:id/toggle
+PATCH  /tasks/:id/toggle?instanceDate=ISO
        → Toggle task completion (todo ↔ done). Sets/clears completedAt.
 
 PATCH  /tasks/reorder
@@ -1324,14 +1327,16 @@ GET    /stream
 
 **Events emitted:**
 
-- `event:created` — `{ id, title, startAt, endAt, categoryId }`
-- `event:updated` — `{ id, ...changedFields }`
+Payloads carry at least the ids below; the client uses only those and refetches.
+
+- `event:created` — `{ id }`
+- `event:updated` — `{ id }`
 - `event:deleted` — `{ id }`
-- `task:created` — `{ id, title, dueAt, status }`
-- `task:updated` — `{ id, ...changedFields }`
-- `task:deleted` — `{ id }`
+- `task:created` — `{ id }`
+- `task:updated` — `{ id }` or `{ ids }`
+- `task:deleted` — `{ id }` or `{ ids }`
 - `reminder:fired` — `{ id, itemType, itemId, title }`
-- `category:updated` — `{ id, ...changedFields }`
+- `category:updated` — `{ id }`, also on creation
 - `category:deleted` — `{ id }`
 
 ### Search
@@ -1456,7 +1461,7 @@ All API endpoints enforce ownership checks:
      - `email`: Enqueues an email job via Resend.
      - `both`: Does both.
    - Emits `reminder:fired` on the user's SSE stream (in-app toast).
-   - Sets `sentAt` timestamp on the Reminder record.
+   - Sets `sentAt` timestamp on the Reminder record. For a series, moves `triggerAt` on to the next occurrence instead.
 5. Failed jobs retry up to 3 times with exponential backoff (1min, 5min, 15min).
 
 ### 14.2 Web Push Setup
@@ -1471,8 +1476,7 @@ All API endpoints enforce ownership checks:
    {
      "title": "Reminder: Team Standup",
      "body": "Starting in 15 minutes",
-     "icon": "/icon-192.png",
-     "data": { "url": "/calendar?date=2026-03-15&view=day" }
+     "url": "https://app.example.com/calendar?date=2026-03-15&view=day"
    }
    ```
 7. On push subscription error (endpoint expired), delete the subscription record.
@@ -1484,6 +1488,8 @@ All API endpoints enforce ownership checks:
 - On mutation (event/task create/update/delete), the service layer calls `sseService.emit(userId, eventType, data)`.
 - Heartbeat: server sends `:heartbeat\n\n` comment every 30 seconds to keep connection alive.
 - Client reconnects automatically (EventSource built-in) with exponential backoff capped at 30 seconds.
+- Events are passed between API instances through Redis pub/sub.
+- A stream is closed when its session ends.
 - Max 5 concurrent SSE connections per user (enforced by rate limiter). Oldest connection is closed on overflow.
 
 ---

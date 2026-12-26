@@ -31,32 +31,32 @@ calley/                          # pnpm + Turborepo monorepo
 
 ## Tech Stack Quick Reference
 
-| What               | Technology                           |
-| ------------------ | ------------------------------------ |
-| Frontend framework | React 18 + TypeScript 5              |
-| Build tool         | Vite 5                               |
-| CSS                | Tailwind CSS v4                      |
-| UI components      | shadcn/ui (Radix-based)              |
-| Client state       | Zustand                              |
-| Server state       | TanStack Query v5                    |
-| Routing            | TanStack Router (file-based)         |
-| Forms              | React Hook Form + Zod                |
-| Dates              | date-fns + date-fns-tz               |
-| Recurrence         | rrule.js (RFC 5545)                  |
-| Drag & drop        | @dnd-kit/core                        |
-| Rich text          | Tiptap v2 (bold, italic, links only) |
-| Animations         | Framer Motion                        |
-| Backend framework  | Hono 5.x                             |
-| ORM                | Drizzle ORM                          |
-| Database           | PostgreSQL 16                        |
-| Auth               | Lucia Auth v3 + Arctic.js (OAuth)    |
-| Job queue          | BullMQ + Redis 7                     |
-| Email              | Resend                               |
-| Logging            | Pino                                 |
-| Password hashing   | argon2 (Argon2id)                    |
-| IDs                | @paralleldrive/cuid2                 |
-| Package manager    | pnpm (strict)                        |
-| Monorepo           | Turborepo                            |
+| What               | Technology                                          |
+| ------------------ | --------------------------------------------------- |
+| Frontend framework | React 18 + TypeScript 5                             |
+| Build tool         | Vite 5                                              |
+| CSS                | Tailwind CSS v4                                     |
+| UI components      | shadcn/ui (Radix-based)                             |
+| Client state       | Zustand                                             |
+| Server state       | TanStack Query v5                                   |
+| Routing            | TanStack Router (file-based)                        |
+| Forms              | React Hook Form + Zod                               |
+| Dates              | date-fns + date-fns-tz                              |
+| Recurrence         | Own bounded expansion (API), rrule.js (web preview) |
+| Drag & drop        | @dnd-kit/core                                       |
+| Rich text          | Tiptap v2 (bold, italic, links only)                |
+| Animations         | Framer Motion                                       |
+| Backend framework  | Hono 5.x                                            |
+| ORM                | Drizzle ORM                                         |
+| Database           | PostgreSQL 16                                       |
+| Auth               | Lucia Auth v3 + Arctic.js (OAuth)                   |
+| Job queue          | BullMQ + Redis 7                                    |
+| Email              | Resend                                              |
+| Logging            | Pino                                                |
+| Password hashing   | argon2 (Argon2id)                                   |
+| IDs                | @paralleldrive/cuid2                                |
+| Package manager    | pnpm (strict)                                       |
+| Monorepo           | Turborepo                                           |
 
 ---
 
@@ -252,21 +252,32 @@ Exception (id: evt_002)
 
 **Expansion flow:**
 
-1. Query finds parent events with RRULE in the date range.
-2. Use `rrule.js` to expand occurrences within the range.
+1. Query finds parent events with an RRULE that may reach into the date range.
+2. `apps/api/src/lib/recurrence-rule.ts` expands them on the wall clock of the series' `timezone`, with a bounded amount of work for any rule. **Do not use `rrule.js` on the server**: some rules make it loop for seconds or forever.
 3. Subtract exDates.
-4. Merge in exception records (matched by `recurringEventId` + `originalDate`).
-5. Return all instances with `isRecurringInstance: true` flag.
+4. Merge in exception records (matched by `recurringEventId` + `originalDate`), including ones moved into the range from outside it.
+5. Return all instances with `isRecurringInstance: true` and `instanceDate`, the _original_ start of the occurrence.
 
-Tasks follow the same expansion flow via `recurrenceService.expandRecurringTasks`, with two differences: their per-instance exceptions are full rows in the tasks table (not a separate table), and `updateTask` scope `'instance'` also adds the occurrence to the parent's exDates — so exceptions are listed as standalone tasks and the expansion simply skips the excluded occurrence.
+Rules that follow from this:
+
+- exDates and exceptions identify an occurrence by its **local calendar day**, not by timestamp, so they survive a change of the series' time.
+- Every write to a series locks its row first; `instanceDate` is verified to be an occurrence.
+- All instances share the parent's `id`. On the web, use `occurrenceKey()` for keys and `applyOptimisticEdit()`/`isInScope()` for cache updates (`lib/occurrence.ts`), never the `id` alone.
+- `PATCH ?scope=all&instanceDate=…` with new times moves the whole series by as much as that occurrence was moved. Send only fields that changed.
+
+Tasks follow the same expansion via `recurrenceService.expandRecurringTasks`, with two differences: their per-instance exceptions are standalone rows in the tasks table, and `updateTask` scope `'instance'` also adds the occurrence to the parent's exDates, so the expansion simply skips it. Lists without a date range show a recurring task once, as its current occurrence; `/toggle?instanceDate=` completes that occurrence only.
+
+Reminders belong to the series. After firing they move on to the next occurrence, and splitting a series copies them.
 
 ### 8. Date/Time Handling
 
 - All dates stored in PostgreSQL as UTC (`TIMESTAMP WITH TIME ZONE`).
 - Frontend converts to user's timezone for display using `date-fns-tz`.
 - User's timezone stored in their profile.
-- All-day events stored as midnight-to-midnight UTC.
-- RRULE expansion uses `date-fns` and `rrule.js` with timezone awareness.
+- All-day events are stored from local midnight to 23:59:59 on their last day, in the user's timezone.
+- A series stores the IANA `timezone` it repeats in; the API converts with `lib/zoned-time.ts`.
+- On the web, a "calendar date" is a `Date` whose local fields hold the wall-clock time in the _profile_ timezone, which need not be the browser's. Cross between those and instants only with `toCalendarDate()` and `toInstant()` from `lib/calendar-dates.ts`; use `useToday()` instead of `isToday()`.
+- Take week start and 12/24-hour format from `useDisplayPreferences()`.
 
 **Critical: never use `new Date()` for business logic without timezone context. Always use `date-fns` utilities.**
 
@@ -638,15 +649,25 @@ test('create and view event', async ({ page }) => {
 
 3. **Lucia Auth v3**: Sessions are managed via cookies. The `authMiddleware` extracts the session and sets `userId` on the Hono context (`c.set('userId', session.userId)`). Always access via `c.get('userId')`.
 
-4. **rrule.js timezone handling**: Always pass `dtstart` with timezone info. Use `RRule.fromString()` for parsing. Use `.between(start, end, true)` for expansion within a range. Be cautious around DST transitions.
+4. **rrule.js is for the web preview only** (`apps/web/src/lib/recurrence-rule.ts`), where it counts whole days in UTC. The API has its own expansion; see §7. `UNTIL` is written as the end of the last day in the user's timezone, converted to UTC.
 
 5. **shadcn/ui**: Components are copied into the project (not imported from a package). They live in `components/ui/`. Customize directly. They use Radix UI primitives under the hood.
 
 6. **BullMQ delayed jobs**: When a reminder is created, compute the delay in milliseconds (`triggerAt - Date.now()`). If the delay is negative (trigger time is in the past), process immediately. On server restart, re-enqueue all unsent reminders.
 
-7. **SSE connections**: EventSource sends the session cookie on same-site GETs, including automatic reconnects — that is the only auth path for `/stream`. An earlier `?token=<sessionId>` fallback was removed: it bypassed the idle-session policy, and raw session IDs in URLs leak into logs, history, and Referer headers. If a client genuinely cannot use cookies, add a short-lived, scoped stream ticket rather than re-introducing the raw session ID.
+7. **SSE connections**: EventSource sends the session cookie on same-site GETs, including automatic reconnects — that is the only auth path for `/stream`. An earlier `?token=<sessionId>` fallback was removed: it bypassed the idle-session policy, and raw session IDs in URLs leak into logs, history, and Referer headers. If a client genuinely cannot use cookies, add a short-lived, scoped stream ticket rather than re-introducing the raw session ID. A stream closes when its session ends, and events reach other API instances through Redis pub/sub. The client uses only the ids they carry and refetches, also after a reconnect.
 
 8. **CSRF token**: The frontend reads the CSRF cookie (which is not HttpOnly) and sends it as the `X-CSRF-Token` header. The backend validates the header matches the cookie. This works because the cookie is `SameSite: Strict` — third-party sites can't read it.
+
+9. **Drag and drop**: `DndCalendarProvider` in `_app.tsx` is the only `DndContext`; the task panel joins it with `useDndMonitor`. Spread `pointerListeners(listeners)` rather than all listeners, as items are buttons that open on Enter.
+
+10. **Event and task forms** are built from `components/forms/` and `hooks/use-item-form.ts`. They read their defaults once, so a refetch never resets what is being typed.
+
+11. **Data in the browser** goes under a key in `STORAGE_KEYS` (`lib/device-data.ts`), which is cleared at sign-out and when another account signs in.
+
+12. **Route files must not export their component**, or the router plugin cannot split it into its own chunk.
+
+13. **A 401 redirects to login** unless its code is `INVALID_CREDENTIALS`. Call `setSigningOut(true)` before ending the session on purpose.
 
 ---
 

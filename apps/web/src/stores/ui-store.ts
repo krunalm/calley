@@ -35,7 +35,6 @@ interface UIStore {
   openTaskDrawer: (opts?: Partial<TaskDrawerState>) => void;
   closeTaskDrawer: () => void;
   toggleSearch: () => void;
-  closeAll: () => void;
 }
 
 const defaultEventDrawer: EventDrawerState = {
@@ -68,11 +67,4 @@ export const useUIStore = create<UIStore>((set) => ({
   closeTaskDrawer: () => set({ taskDrawer: defaultTaskDrawer }),
 
   toggleSearch: () => set((s) => ({ searchOpen: !s.searchOpen })),
-
-  closeAll: () =>
-    set({
-      eventDrawer: defaultEventDrawer,
-      taskDrawer: defaultTaskDrawer,
-      searchOpen: false,
-    }),
 }));

@@ -320,3 +320,150 @@ test('shortcuts stay out of the way of an open dialog', async ({ authedPage: pag
   await page.keyboard.press('Escape');
   await expect(page.locator('[aria-label="Calendar day view"]')).toBeVisible();
 });
+
+test('week start and time format apply throughout', async ({ page, api, category }) => {
+  await api.patch('/auth/me', { weekStart: 1, timeFormat: '24h' });
+  await api.createEvent({
+    title: 'Workshop',
+    startAt: utcAt(2031, 3, 12, 14),
+    endAt: utcAt(2031, 3, 12, 16),
+    categoryId: category.id,
+  });
+  await adoptApiSession(page, api);
+  await openDay(page, '2031-03-12', 'week');
+  await expect(page.locator('h2').first()).toHaveText('Mar 10 – 16, 2031');
+  await expect(page.locator('[data-event-id]')).toContainText('14:00 – 16:00');
+  // The mini-calendar begins with Monday 24 February too
+  await expect(
+    page
+      .locator('[aria-label="Sidebar"]')
+      .getByRole('button', { name: /, 2031$/ })
+      .first(),
+  ).toHaveAccessibleName('Monday, February 24, 2031');
+});
+
+test('bulk actions leave tasks alone that a filter has hidden', async ({
+  authedPage: page,
+  api,
+  category,
+}) => {
+  await api.createTask({ title: 'Urgent', priority: 'high', categoryId: category.id });
+  await api.createTask({ title: 'Someday', priority: 'low', categoryId: category.id });
+  await page.getByRole('button', { name: 'Toggle task panel' }).click();
+  const panel = page.getByRole('complementary', { name: 'Task panel' });
+  await expect(panel.getByText('Someday')).toBeVisible();
+  await panel
+    .getByRole('button', { name: /select/i })
+    .first()
+    .click();
+  await panel.getByText('Urgent').click();
+  await panel.getByText('Someday').click();
+  await panel.getByRole('combobox', { name: 'Filter by priority' }).click();
+  await page.getByRole('option', { name: 'High' }).click();
+  await expect(panel.getByText('Someday')).toBeHidden();
+  await panel.getByRole('button', { name: /complete/i }).click();
+
+  await expect
+    .poll(async () => (await api.listTasks()).map((t) => `${t.title} ${t.status}`).sort())
+    .toEqual(['Someday todo', 'Urgent done']);
+});
+
+test('an account without a password can be deleted by its email', async ({ page, api }) => {
+  await adoptApiSession(page, api);
+  await page.route('**/auth/me', async (route) => {
+    if (route.request().method() === 'DELETE') {
+      await route.fulfill({ status: 204 });
+      return;
+    }
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...(await response.json()), hasPassword: false } });
+  });
+  await page.goto('/settings/profile');
+  await expect(page.getByLabel('Current password')).toHaveCount(0);
+  await expect(page.getByRole('link', { name: 'Forgot password' })).toBeVisible();
+
+  await page.getByRole('button', { name: 'Delete account' }).click();
+  const email = api.credentials?.email ?? '';
+  const confirm = page.getByRole('button', { name: 'Delete my account' });
+  await page.getByLabel(`Enter ${email} to confirm`).fill('someone@example.com');
+  await expect(confirm).toBeDisabled();
+  await page.getByLabel(`Enter ${email} to confirm`).fill(email);
+  const request = page.waitForRequest((r) => r.method() === 'DELETE');
+  await confirm.click();
+  expect((await request).postDataJSON()).toEqual({ confirmEmail: email });
+});
+
+test('sessions on phones are labelled as such', async ({ page, api }) => {
+  const now = new Date().toISOString();
+  const agents = [
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36',
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1 Version/17.0 Safari/604.1',
+  ];
+  await adoptApiSession(page, api);
+  await page.route('**/auth/sessions', (route) =>
+    route.fulfill({
+      json: agents.map((userAgent, i) => ({
+        id: `s${i}`,
+        userAgent,
+        isCurrent: i === 0,
+        createdAt: now,
+        lastActiveAt: now,
+      })),
+    }),
+  );
+  await page.goto('/settings/sessions');
+  await expect(page.getByText('Chrome on Android')).toBeVisible();
+  await expect(page.getByText('Safari on iOS')).toBeVisible();
+});
+
+test('changes missed while the live connection was down are fetched', async ({
+  page,
+  api,
+  category,
+}) => {
+  await adoptApiSession(page, api);
+  // The first connection ends at once; the browser then opens another by itself
+  let connections = 0;
+  let release = () => {};
+  const created = new Promise<void>((resolve) => (release = resolve));
+  await page.route('**/stream', async (route) => {
+    connections += 1;
+    if (connections > 1) await created;
+    await route.fulfill({
+      status: 200,
+      headers: {
+        'content-type': 'text/event-stream',
+        'access-control-allow-origin': 'http://localhost:5173',
+        'access-control-allow-credentials': 'true',
+      },
+      body: 'retry: 100\n\n:connected\n\n',
+    });
+  });
+  await openDay(page, '2031-03-12');
+  await expect.poll(() => connections).toBeGreaterThan(1);
+  await api.createEvent({
+    title: 'Missed',
+    startAt: WEDNESDAY,
+    endAt: isoPlusHours(WEDNESDAY, 1),
+    categoryId: category.id,
+  });
+  await expect(page.locator('[data-event-id]')).toHaveCount(0);
+  release();
+  await expect(page.locator('[data-event-id]')).toContainText('Missed');
+});
+
+test('another account does not inherit what the last one left in the browser', async ({
+  authedPage: page,
+  otherApi,
+}) => {
+  await page.evaluate(() =>
+    localStorage.setItem('calley_recent_searches', JSON.stringify(['divorce lawyer'])),
+  );
+  await page.context().clearCookies();
+  await adoptApiSession(page, otherApi);
+  await page.goto('/calendar');
+  await expect(page.locator('[aria-label="Calendar month view"]')).toBeVisible();
+  await page.keyboard.press('Control+k');
+  await expect(page.getByText('Type to search events and tasks')).toBeVisible();
+  await expect(page.getByText('divorce lawyer')).toHaveCount(0);
+});

@@ -131,32 +131,4 @@ describe('useUIStore', () => {
       expect(useUIStore.getState().searchOpen).toBe(false);
     });
   });
-
-  // ─── closeAll ─────────────────────────────────────────────────────────────
-
-  describe('closeAll', () => {
-    it('should close everything when all drawers and search are open', () => {
-      useUIStore.getState().openEventDrawer({ eventId: 'evt_1' });
-      useUIStore.getState().openTaskDrawer({ taskId: 'task_1' });
-      useUIStore.setState({ searchOpen: true });
-
-      useUIStore.getState().closeAll();
-
-      const state = useUIStore.getState();
-      expect(state.eventDrawer.open).toBe(false);
-      expect(state.eventDrawer.eventId).toBeNull();
-      expect(state.taskDrawer.open).toBe(false);
-      expect(state.taskDrawer.taskId).toBeNull();
-      expect(state.searchOpen).toBe(false);
-    });
-
-    it('should be a no-op when everything is already closed', () => {
-      useUIStore.getState().closeAll();
-
-      const state = useUIStore.getState();
-      expect(state.eventDrawer.open).toBe(false);
-      expect(state.taskDrawer.open).toBe(false);
-      expect(state.searchOpen).toBe(false);
-    });
-  });
 });
